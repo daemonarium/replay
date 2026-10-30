@@ -12,6 +12,9 @@ export interface TraceLocEntry {
   functionName: string
   blockName: string
   instructionOffset: number
+  file: string
+  line: number
+  column: number
 }
 
 export interface TraceLocMap {
@@ -72,6 +75,9 @@ function traceLocRegistry(): { registry: TypeRegistry; mapType: TypeDescription 
       { name: 'functionName', type: string_, annotations: [] },
       { name: 'blockName', type: string_, annotations: [] },
       { name: 'instructionOffset', type: u32, annotations: [] },
+      { name: 'file', type: string_, annotations: [] },
+      { name: 'line', type: u32, annotations: [] },
+      { name: 'column', type: u32, annotations: [] },
     ],
   })
   const list = TypeDescription.create({
@@ -97,6 +103,9 @@ function asEntry(value: unknown): TraceLocEntry {
     functionName: String(row.functionName ?? ''),
     blockName: String(row.blockName ?? ''),
     instructionOffset: Number(row.instructionOffset),
+    file: String(row.file ?? ''),
+    line: Number(row.line ?? 0),
+    column: Number(row.column ?? 0),
   }
 }
 
