@@ -6,6 +6,18 @@ import { ReplayError } from './types.js'
 
 export type FlushHandler = (socket: number, bytes: Uint8Array) => void
 
+export interface TraceImportNames {
+  module: string
+  name: string
+}
+
+export interface TraceLogEntry {
+  locId: number
+  manaUsed: number
+  /** Frame being applied, or -1 for calls during module start. */
+  frameIndex: number
+}
+
 function wasiImports(memory: WebAssembly.Memory): Record<string, Function> {
   const decoder = new TextDecoder()
   function readIovs(iovsPtr: number, iovsLen: number): string {
@@ -65,6 +77,9 @@ export class ReplayHost {
   manaLimit = Number.MAX_SAFE_INTEGER
   /** When true, next callSocketData hits `debugger;` then clears the flag. */
   breakBeforeSocketData = false
+  /** Set by ReplayRuntime to the frame index before each frame runs. */
+  traceFrameIndex = -1
+  readonly traceLog: TraceLogEntry[] = []
   private onFlush: FlushHandler
 
   constructor(
@@ -82,7 +97,8 @@ export class ReplayHost {
     memorySnapshot: Uint8Array,
     manaUsed: number,
     manaLimit: number,
-    onFlush: FlushHandler
+    onFlush: FlushHandler,
+    traceImport?: TraceImportNames
   ): Promise<ReplayHost> {
     const wasmModule = await WebAssembly.compile(code as unknown as BufferSource)
     const requiredPages = Math.max(1, Math.ceil(memorySnapshot.length / 65536))
@@ -102,6 +118,11 @@ export class ReplayHost {
         waos_socket_input_drain: (_socket: number) => {},
         waos_use_mana: (mana: number | bigint) => host.useMana(mana),
       },
+    }
+    if (traceImport) {
+      const bucket = (imports[traceImport.module] ?? {}) as Record<string, Function>
+      bucket[traceImport.name] = (locId: number) => host.handleTrace(locId)
+      imports[traceImport.module] = bucket
     }
 
     const moduleImports = WebAssembly.Module.imports(wasmModule)
@@ -127,6 +148,15 @@ export class ReplayHost {
 
     host.moduleSockets = await ModuleSockets.fromInstance(host.instance, memory)
     return host
+  }
+
+  handleTrace(locId: number): void {
+    const id = typeof locId === 'bigint' ? Number(locId) : locId
+    this.traceLog.push({
+      locId: id,
+      manaUsed: this.manaUsed,
+      frameIndex: this.traceFrameIndex,
+    })
   }
 
   useMana(mana: number | bigint): void {

@@ -1,5 +1,5 @@
 import { parseMonitorFrames, createMonitorCodecs } from './frames.js'
-import { ReplayHost } from './host.js'
+import { ReplayHost, type TraceImportNames } from './host.js'
 import { resolveDataFrameIndex } from './debugReplay.js'
 import {
   type DecodedFrame,
@@ -21,23 +21,30 @@ export interface ReplayState {
   stopped: boolean
 }
 
+export interface ReplayOptions {
+  trace?: TraceImportNames
+}
+
 export class ReplayRuntime {
   readonly dump: RecordingDump
   readonly frames: DecodedFrame[]
   host: ReplayHost
   readonly state: ReplayState
   private pendingOut: Map<number, Uint8Array[]>
+  private readonly options: ReplayOptions
 
   private constructor(
     dump: RecordingDump,
     host: ReplayHost,
     frames: DecodedFrame[],
-    pendingOut: Map<number, Uint8Array[]>
+    pendingOut: Map<number, Uint8Array[]>,
+    options: ReplayOptions
   ) {
     this.dump = dump
     this.host = host
     this.frames = frames
     this.pendingOut = pendingOut
+    this.options = options
     const topology = new Map<number, TopologyBinding>()
     for (const b of dump.bindings.bindings) {
       topology.set(b.socket, {
@@ -56,7 +63,7 @@ export class ReplayRuntime {
     }
   }
 
-  static async create(dump: RecordingDump): Promise<ReplayRuntime> {
+  static async create(dump: RecordingDump, options: ReplayOptions = {}): Promise<ReplayRuntime> {
     if (!dump.code.length) {
       throw new ReplayError('RecordingDump.code is empty')
     }
@@ -72,11 +79,11 @@ export class ReplayRuntime {
       codecs,
       format: SerializationFormat.Flat,
     })
-    const { host, pendingOut } = await ReplayRuntime.createHost(dump)
-    return new ReplayRuntime(dump, host, frames, pendingOut)
+    const { host, pendingOut } = await ReplayRuntime.createHost(dump, options)
+    return new ReplayRuntime(dump, host, frames, pendingOut, options)
   }
 
-  private static async createHost(dump: RecordingDump): Promise<{
+  private static async createHost(dump: RecordingDump, options: ReplayOptions): Promise<{
     host: ReplayHost
     pendingOut: Map<number, Uint8Array[]>
   }> {
@@ -90,7 +97,8 @@ export class ReplayRuntime {
         const q = pendingOut.get(socket) ?? []
         q.push(bytes)
         pendingOut.set(socket, q)
-      }
+      },
+      options.trace
     )
     return { host, pendingOut }
   }
@@ -117,7 +125,7 @@ export class ReplayRuntime {
    */
   async seek(index: number): Promise<void> {
     const clamped = Math.max(0, Math.min(Math.floor(index), this.frames.length))
-    const { host, pendingOut } = await ReplayRuntime.createHost(this.dump)
+    const { host, pendingOut } = await ReplayRuntime.createHost(this.dump, this.options)
     this.host = host
     this.pendingOut = pendingOut
     this.resetStateFromBindings()
@@ -141,6 +149,7 @@ export class ReplayRuntime {
       return false
     }
     this.state.index += 1
+    this.host.traceFrameIndex = this.state.index - 1
     try {
       this.applyFrame(frame)
     } catch (error) {
