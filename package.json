@@ -1,0 +1,15 @@
+{
+  "name": "@daemonarium/replay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Headless deterministic replay of .waosrec / debug-store session dumps",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./browser": "./src/browser.ts"
+  },
+  "dependencies": {
+    "@daemonarium/kernel": "0.1.0",
+    "@daemonarium/rpc": "0.1.0"
+  }
+}
