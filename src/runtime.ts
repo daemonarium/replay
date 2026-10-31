@@ -1,5 +1,5 @@
 import { parseMonitorFrames, createMonitorCodecs } from './frames.js'
-import { ReplayHost, type TraceImportNames } from './host.js'
+import { ReplayHost, type MemoryPlanSite, type TraceImportNames } from './host.js'
 import { resolveDataFrameIndex } from './debugReplay.js'
 import {
   type DecodedFrame,
@@ -23,6 +23,10 @@ export interface ReplayState {
 
 export interface ReplayOptions {
   trace?: TraceImportNames
+  traceLocal?: TraceImportNames
+  traceGlobal?: TraceImportNames
+  traceStore?: TraceImportNames
+  memoryPlan?: Map<number, MemoryPlanSite>
 }
 
 export class ReplayRuntime {
@@ -98,7 +102,11 @@ export class ReplayRuntime {
         q.push(bytes)
         pendingOut.set(socket, q)
       },
-      options.trace
+      options.trace,
+      options.traceLocal,
+      options.traceGlobal,
+      options.memoryPlan,
+      options.traceStore
     )
     return { host, pendingOut }
   }

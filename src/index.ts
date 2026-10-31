@@ -23,9 +23,32 @@ export {
   deserializeTypedBytes,
   type SessionFileMap,
 } from './load.js'
-export { ReplayHost, type TraceImportNames, type TraceLogEntry } from './host.js'
+export {
+  ReplayHost,
+  readPlanBytes,
+  frameBaseFromLogs,
+  type TraceImportNames,
+  type TraceLogEntry,
+  type TraceLocalEvent,
+  type TraceGlobalEvent,
+  type TraceStoreEvent,
+  type TraceMemoryEvent,
+  type MemoryPlanVar,
+  type MemoryPlanSite,
+} from './host.js'
 export { ReplayRuntime, type ReplayOptions, type ReplayState } from './runtime.js'
-export { readTraceLocMap, type TraceLocEntry, type TraceLocMap } from './traceLocMap.js'
+export {
+  readTraceLocMap,
+  readTraceLocalMap,
+  readTraceGlobalMap,
+  customSection,
+  type TraceLocEntry,
+  type TraceLocMap,
+  type TraceLocalSlot,
+  type TraceLocalMap,
+  type TraceGlobalSlot,
+  type TraceGlobalMap,
+} from './traceLocMap.js'
 export {
   resolveDataFrameIndex,
   formatPreviewValue,
