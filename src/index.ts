@@ -27,6 +27,12 @@ export {
   ReplayHost,
   readPlanBytes,
   frameBaseFromLogs,
+  containerSpan,
+  containerImage,
+  containerActivationKey,
+  containerPostRead,
+  storePlanExtra,
+  expandWalk,
   type TraceImportNames,
   type TraceLogEntry,
   type TraceLocalEvent,
@@ -35,6 +41,12 @@ export {
   type TraceMemoryEvent,
   type MemoryPlanVar,
   type MemoryPlanSite,
+  type PlanRead,
+  type StorePlanExtra,
+  type ExpandField,
+  type FollowedBytes,
+  type ExpandWalk,
+  type ContainerLayout,
 } from './host.js'
 export { ReplayRuntime, type ReplayOptions, type ReplayState } from './runtime.js'
 export {

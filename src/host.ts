@@ -56,7 +56,29 @@ export interface TraceStoreEvent {
   bits: bigint
   /** Pointee bytes when this store writes a pointer variable. */
   follow?: Uint8Array
+  /** Characters or container elements after this store, when the slot is a libc++ container. */
+  image?: Uint8Array
+  /** The image stopped at the display cap. */
+  truncated?: boolean
 }
+
+/** One field the host may follow while expanding a variable. */
+export interface ExpandField {
+  offset: number
+  size: number
+  kind: 'scalar' | 'struct' | 'array' | 'pointer'
+  /** Array length. Pointer and array children live in fields. */
+  count?: number
+  fields?: ExpandField[]
+}
+
+/** Bytes read at one address while expanding pointers. */
+export interface FollowedBytes {
+  addr: number
+  bytes: Uint8Array
+}
+
+export type ContainerLayout = 'libcxx-string' | 'libcxx-vector' | 'libcxx-tree' | 'libcxx-hash'
 
 /** One memory variable to read when its trace point runs. */
 export interface MemoryPlanVar {
@@ -65,6 +87,18 @@ export interface MemoryPlanVar {
   byteSize: number
   /** When set, the variable is a pointer and this many bytes are read at its target. */
   followBytes?: number
+  /** libc++ ABI 2 container. The object itself is byteSize bytes. */
+  layout?: ContainerLayout
+  /** Element width. Absent for strings. */
+  elementSize?: number
+  /** Map key width. Absent for set, string, and vector. */
+  keySize?: number
+  /** Pointer schema used when this variable is expanded. */
+  expand?: ExpandField
+  /** How far expand follows pointers and nested fields. */
+  expandDepth?: number
+  /** The schema describes one container element, not the container object. */
+  expandElements?: boolean
 }
 
 /**
@@ -86,6 +120,23 @@ export interface TraceMemoryEvent {
   offset: number
   bytes: Uint8Array
   follow?: Uint8Array
+  /** Characters or container elements decoded from the object. */
+  image?: Uint8Array
+  truncated?: boolean
+  /** Taken at the next trace of this activation, after the line and its callees. */
+  post?: boolean
+  /** Pointees read because this variable was expanded. */
+  followed?: FollowedBytes[]
+  /** Addresses already seen, so a second pointer to them is a cycle. */
+  cycles?: number[]
+  /** Depth used for this expansion. */
+  expandDepth?: number
+}
+
+interface ContainerCursor {
+  locId: number
+  seq: number
+  base: number
 }
 
 function wasiImports(memory: WebAssembly.Memory): Record<string, Function> {
@@ -157,6 +208,9 @@ export class ReplayHost {
   /** Keyed by locId. Read from live module memory inside handleTrace. */
   memoryPlan?: Map<number, MemoryPlanSite>
   private traceSeq = 0
+  private containerFrame = Number.NaN
+  /** Last trace of one function activation, so the next line can sample containers. */
+  private containerOpen = new Map<string, ContainerCursor>()
   private onFlush: FlushHandler
 
   constructor(
@@ -268,6 +322,7 @@ export class ReplayHost {
       frameIndex: this.traceFrameIndex,
     })
     this.traceSeq += 1
+    this.captureContainerPost(id, seq)
     this.capturePlannedMemory(id, seq)
   }
 
@@ -295,6 +350,7 @@ export class ReplayHost {
     const width = typeof size === 'bigint' ? Number(size) : size
     if (!this.keepStore(id, address, seq)) return
     const packed = rawBits(bits)
+    const extra = this.storeExtra(id, address, seq, packed, width)
     this.storeLog.push({
       seq,
       frameIndex: this.traceFrameIndex,
@@ -302,39 +358,31 @@ export class ReplayHost {
       addr: address,
       size: width,
       bits: packed,
-      follow: this.pointerFollow(id, address, seq, packed, width),
+      follow: extra?.follow,
+      image: extra?.image,
+      truncated: extra?.truncated,
     })
   }
 
-  /** Bytes at the pointer this store just wrote, when the slot is a planned pointer. */
-  private pointerFollow(locId: number, addr: number, seq: number, bits: bigint, size: number): Uint8Array | undefined {
-    if (size < 4) return undefined
+  /** Pointee and container image for a store that just landed in live memory. */
+  private storeExtra(
+    locId: number,
+    addr: number,
+    seq: number,
+    bits: bigint,
+    size: number
+  ): StorePlanExtra | undefined {
     const site = this.memoryPlan?.get(locId)
     if (!site) return undefined
     const base = this.frameBase(site, seq)
     if (base === undefined) return undefined
-    for (const variable of site.vars) {
-      if (!variable.followBytes || variable.followBytes <= 0) continue
-      const start = base + variable.offset
-      if (addr < start || addr >= start + variable.byteSize) continue
-      const pointee = Number(bits & 0xffffffffn)
-      return this.readBytes(pointee, variable.followBytes)
-    }
-    return undefined
-  }
-
-  private readBytes(addr: number, size: number): Uint8Array | undefined {
-    if (addr <= 0 || size <= 0) return undefined
-    const memory = this.liveMemory()
-    const view = new Uint8Array(memory.buffer)
-    if (addr + size > view.length) return undefined
-    return view.slice(addr, addr + size)
+    return storePlanExtra(this.liveMemory(), base, site.vars, addr, bits, size)
   }
 
   /**
    * A locId with a memory plan keeps a store only when it lands in a planned
-   * variable or in the bytes that variable's pointer targets. A module with
-   * no plan keeps every store.
+   * variable, that variable's pointer target, or a libc++ string/vector buffer.
+   * A module with no plan keeps every store.
    */
   private keepStore(locId: number, addr: number, seq: number): boolean {
     const site = this.memoryPlan?.get(locId)
@@ -342,11 +390,16 @@ export class ReplayHost {
     const base = this.frameBase(site, seq)
     if (base === undefined) return false
     const memory = this.liveMemory()
+    const bytes = new Uint8Array(memory.buffer)
     const view = new DataView(memory.buffer)
     const limit = memory.buffer.byteLength
     for (const variable of site.vars) {
       const start = base + variable.offset
       if (addr >= start && addr < start + variable.byteSize) return true
+      if (variable.layout && start >= 0 && start + variable.byteSize <= limit) {
+        const span = containerSpan(bytes.subarray(start, start + variable.byteSize), variable.layout, variable.elementSize)
+        if (span && addr >= span.addr && addr < span.addr + span.size) return true
+      }
       if (!variable.followBytes || variable.followBytes <= 0 || variable.byteSize < 4) continue
       if (start < 0 || start + 4 > limit) continue
       const pointee = view.getUint32(start, true)
@@ -377,6 +430,38 @@ export class ReplayHost {
     return frameBaseFromLogs(site, seq, this.traceFrameIndex, this.localLog, this.globalLog)
   }
 
+  /** Re-read containers of the previous line in this activation. */
+  private captureContainerPost(locId: number, seq: number): void {
+    if (this.containerFrame !== this.traceFrameIndex) {
+      this.containerOpen.clear()
+      this.containerFrame = this.traceFrameIndex
+    }
+    const site = this.memoryPlan?.get(locId)
+    if (!site) return
+    const base = this.frameBase(site, seq)
+    if (base === undefined) return
+    const key = containerActivationKey(this.traceFrameIndex, site, base)
+    const previous = this.containerOpen.get(key)
+    this.containerOpen.set(key, { locId, seq, base })
+    if (!previous) return
+    for (const read of containerPostRead(this.liveMemory(), site, base)) {
+      this.memoryLog.push({
+        seq: previous.seq,
+        frameIndex: this.traceFrameIndex,
+        locId: previous.locId,
+        offset: read.offset,
+        bytes: read.bytes,
+        follow: read.follow,
+        image: read.image,
+        truncated: read.truncated,
+        followed: read.followed,
+        cycles: read.cycles,
+        expandDepth: read.expandDepth,
+        post: true,
+      })
+    }
+  }
+
   private capturePlannedMemory(locId: number, seq: number): void {
     const site = this.memoryPlan?.get(locId)
     if (!site || site.vars.length === 0) return
@@ -391,6 +476,11 @@ export class ReplayHost {
         offset: read.offset,
         bytes: read.bytes,
         follow: read.follow,
+        image: read.image,
+        truncated: read.truncated,
+        followed: read.followed,
+        cycles: read.cycles,
+        expandDepth: read.expandDepth,
       })
     }
   }
@@ -496,6 +586,363 @@ export interface PlanRead {
   offset: number
   bytes: Uint8Array
   follow?: Uint8Array
+  image?: Uint8Array
+  truncated?: boolean
+  followed?: FollowedBytes[]
+  cycles?: number[]
+  expandDepth?: number
+}
+
+export interface StorePlanExtra {
+  follow?: Uint8Array
+  image?: Uint8Array
+  truncated?: boolean
+}
+
+const STRING_LIMIT = 64
+const VECTOR_LIMIT = 16
+const ASSOC_LIMIT = 16
+const EXPAND_NODE_LIMIT = 32
+const BUFFER_LIMIT = 1_048_576
+const TREE_VALUE_OFFSET = 16
+const HASH_VALUE_OFFSET = 8
+const HASH_FIRST_OFFSET = 8
+const HASH_SIZE_OFFSET = 12
+const TREE_SENTINEL_OFFSET = 4
+
+function readU32At(bytes: Uint8Array, offset: number): number {
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset, true)
+}
+
+function copyLimited(
+  memory: Uint8Array,
+  addr: number,
+  size: number,
+  limit: number
+): { image: Uint8Array; truncated: boolean } {
+  if (addr <= 0 || size <= 0 || size > BUFFER_LIMIT) return { image: new Uint8Array(), truncated: false }
+  const shown = Math.min(size, limit)
+  if (addr + shown > memory.length) return { image: new Uint8Array(), truncated: false }
+  return { image: memory.slice(addr, addr + shown), truncated: size > limit }
+}
+
+/**
+ * Heap span of a libc++ ABI 2 string or vector. Short strings keep their
+ * characters in the object, so they have no span. A wild size is ignored.
+ */
+export function containerSpan(
+  objectBytes: Uint8Array,
+  layout: ContainerLayout,
+  elementSize?: number
+): { addr: number; size: number } | undefined {
+  if (layout === 'libcxx-tree' || layout === 'libcxx-hash') return undefined
+  if (objectBytes.length < 12) return undefined
+  if (layout === 'libcxx-string') {
+    if ((objectBytes[11]! & 0x80) === 0) return undefined
+    const addr = readU32At(objectBytes, 0)
+    const size = readU32At(objectBytes, 4)
+    if (addr <= 0 || size <= 0 || size > BUFFER_LIMIT) return undefined
+    return { addr, size }
+  }
+  const elem = elementSize ?? 0
+  if (elem <= 0) return undefined
+  const begin = readU32At(objectBytes, 0)
+  const end = readU32At(objectBytes, 4)
+  if (begin <= 0 || end <= begin) return undefined
+  const size = end - begin
+  if (size > BUFFER_LIMIT) return undefined
+  return { addr: begin, size }
+}
+
+function readPtr(memory: Uint8Array, addr: number): number {
+  if (addr < 0 || addr + 4 > memory.length) return 0
+  return new DataView(memory.buffer, memory.byteOffset, memory.byteLength).getUint32(addr, true)
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const size = parts.reduce((sum, part) => sum + part.length, 0)
+  const out = new Uint8Array(size)
+  let cursor = 0
+  for (const part of parts) {
+    out.set(part, cursor)
+    cursor += part.length
+  }
+  return out
+}
+
+/** Next inorder node. The sentinel is the tree's end node, not an element. */
+function treeSuccessor(memory: Uint8Array, node: number, sentinel: number): number {
+  const right = readPtr(memory, node + 4)
+  if (right > 0 && right !== sentinel) {
+    let cursor = right
+    const guard = new Set<number>()
+    while (cursor > 0 && cursor !== sentinel && !guard.has(cursor)) {
+      guard.add(cursor)
+      if (guard.size > ASSOC_LIMIT * 4) return 0
+      const left = readPtr(memory, cursor)
+      if (left <= 0 || left === sentinel) return cursor
+      cursor = left
+    }
+    return 0
+  }
+  let cursor = node
+  const guard = new Set<number>()
+  while (cursor > 0 && !guard.has(cursor)) {
+    guard.add(cursor)
+    if (guard.size > ASSOC_LIMIT * 4) return 0
+    const parent = readPtr(memory, cursor + 8)
+    if (parent <= 0 || parent === sentinel) return sentinel
+    if (readPtr(memory, parent) === cursor) return parent
+    cursor = parent
+  }
+  return 0
+}
+
+function assocValues(
+  memory: Uint8Array,
+  elementSize: number,
+  count: number,
+  first: number,
+  nextOf: (node: number) => number,
+  valueOffset: number,
+  stop: number
+): { image: Uint8Array; truncated: boolean; addrs: number[] } {
+  if (count <= 0 || count > BUFFER_LIMIT || elementSize <= 0 || first <= 0 || first === stop) {
+    return { image: new Uint8Array(), truncated: false, addrs: [] }
+  }
+  const parts: Uint8Array[] = []
+  const addrs: number[] = []
+  const seen = new Set<number>()
+  let node = first
+  const shown = Math.min(count, ASSOC_LIMIT)
+  while (node > 0 && node !== stop && parts.length < shown) {
+    if (seen.has(node)) break
+    seen.add(node)
+    const valueAt = node + valueOffset
+    if (valueAt < 0 || valueAt + elementSize > memory.length) break
+    parts.push(memory.slice(valueAt, valueAt + elementSize))
+    addrs.push(valueAt)
+    node = nextOf(node)
+  }
+  return { image: concatBytes(parts), truncated: count > ASSOC_LIMIT, addrs }
+}
+
+/** Characters or elements of one libc++ ABI 2 object. Empty when the pointer is unusable. */
+export function containerImage(
+  memory: Uint8Array,
+  objectBytes: Uint8Array,
+  layout: ContainerLayout,
+  elementSize?: number,
+  objectAddr = 0
+): { image: Uint8Array; truncated: boolean; addrs: number[] } {
+  const empty = { image: new Uint8Array(), truncated: false, addrs: [] as number[] }
+  if (layout === 'libcxx-string') {
+    if (objectBytes.length < 12) return empty
+    const long = (objectBytes[11]! & 0x80) !== 0
+    if (!long) {
+      const size = objectBytes[11]! & 0x7f
+      const shown = Math.min(size, 11, STRING_LIMIT)
+      return { image: objectBytes.slice(0, shown), truncated: size > STRING_LIMIT, addrs: [] }
+    }
+    const copied = copyLimited(memory, readU32At(objectBytes, 0), readU32At(objectBytes, 4), STRING_LIMIT)
+    return { image: copied.image, truncated: copied.truncated, addrs: [] }
+  }
+  const elem = elementSize ?? 0
+  if (elem <= 0) return empty
+  if (layout === 'libcxx-vector') {
+    if (objectBytes.length < 12) return empty
+    const begin = readU32At(objectBytes, 0)
+    const end = readU32At(objectBytes, 4)
+    if (begin <= 0 || end < begin || (end - begin) % elem !== 0) return empty
+    const count = (end - begin) / elem
+    const shown = Math.min(count, VECTOR_LIMIT)
+    const copied = copyLimited(memory, begin, shown * elem, shown * elem)
+    const addrs: number[] = []
+    for (let index = 0; index < copied.image.length / elem; index++) addrs.push(begin + index * elem)
+    return { image: copied.image, truncated: count > VECTOR_LIMIT, addrs }
+  }
+  if (layout === 'libcxx-tree') {
+    if (objectBytes.length < 12 || objectAddr <= 0) return empty
+    const sentinel = objectAddr + TREE_SENTINEL_OFFSET
+    return assocValues(
+      memory,
+      elem,
+      readU32At(objectBytes, 8),
+      readU32At(objectBytes, 0),
+      (node) => treeSuccessor(memory, node, sentinel),
+      TREE_VALUE_OFFSET,
+      sentinel
+    )
+  }
+  if (objectBytes.length < 20) return empty
+  return assocValues(
+    memory,
+    elem,
+    readU32At(objectBytes, HASH_SIZE_OFFSET),
+    readU32At(objectBytes, HASH_FIRST_OFFSET),
+    (node) => readPtr(memory, node),
+    HASH_VALUE_OFFSET,
+    0
+  )
+}
+
+export interface ExpandWalk {
+  followed: FollowedBytes[]
+  cycles: number[]
+}
+
+/**
+ * Follow pointers in one value. A repeated address is recorded as a cycle
+ * and is not read again. depth 0 keeps the object's own bytes and stops.
+ */
+export function expandWalk(
+  memory: Uint8Array,
+  addr: number,
+  bytes: Uint8Array,
+  schema: ExpandField,
+  depth: number,
+  shared?: { followed: FollowedBytes[]; cycles: number[]; visited: Set<number> }
+): ExpandWalk {
+  const followed = shared?.followed ?? []
+  const cycles = shared?.cycles ?? []
+  const visited = shared?.visited ?? new Set<number>()
+  if (schema.kind !== 'pointer' && addr > 0) visited.add(addr)
+  walk(addr, bytes, schema, depth)
+  return { followed, cycles }
+
+  function walk(base: number, value: Uint8Array, field: ExpandField, remaining: number): void {
+    if (remaining <= 0 || !field.fields || field.fields.length === 0) return
+    if (field.kind === 'pointer') {
+      follow(value, field, remaining)
+      return
+    }
+    if (field.kind === 'array') {
+      const element = field.fields[0]
+      if (!element || element.size <= 0) return
+      const count = Math.min(field.count ?? 0, VECTOR_LIMIT)
+      for (let index = 0; index < count; index++) {
+        const start = index * element.size
+        walk(base + start, value.subarray(start, start + element.size), element, remaining - 1)
+      }
+      return
+    }
+    if (field.kind !== 'struct') return
+    for (const child of field.fields) {
+      const start = child.offset
+      const slice = value.subarray(start, start + Math.max(child.size, 0))
+      if (child.kind === 'pointer') follow(slice, child, remaining)
+      else if (child.kind === 'struct' || child.kind === 'array') walk(base + start, slice, child, remaining - 1)
+    }
+  }
+
+  function follow(pointer: Uint8Array, field: ExpandField, remaining: number): void {
+    if (remaining <= 0 || pointer.length < 4) return
+    const target = readU32At(pointer, 0)
+    if (target <= 0) return
+    if (visited.has(target)) {
+      cycles.push(target)
+      return
+    }
+    if (followed.length >= EXPAND_NODE_LIMIT) return
+    const pointee = field.fields?.[0]
+    const size = pointee?.size ?? 0
+    if (!pointee || size <= 0 || target + size > memory.length) return
+    visited.add(target)
+    const copied = memory.slice(target, target + size)
+    followed.push({ addr: target, bytes: copied })
+    walk(target, copied, pointee, remaining - 1)
+  }
+}
+
+export function containerActivationKey(frameIndex: number, site: MemoryPlanSite, base: number): string {
+  return `${frameIndex}:${site.locIds[0] ?? 0}:${base}`
+}
+
+/** Container slots only, read after the previous line of this activation has finished. */
+export function containerPostRead(
+  memory: WebAssembly.Memory,
+  site: MemoryPlanSite,
+  base: number
+): PlanRead[] {
+  const vars = site.vars.filter((variable) => variable.layout)
+  if (vars.length === 0) return []
+  return readPlanBytes(memory, base, vars)
+}
+
+/** Pointee bytes and the container image for a store that just updated live memory. */
+export function storePlanExtra(
+  memory: WebAssembly.Memory,
+  base: number,
+  vars: MemoryPlanVar[],
+  addr: number,
+  bits: bigint,
+  size: number
+): StorePlanExtra {
+  const view = new Uint8Array(memory.buffer)
+  let follow: Uint8Array | undefined
+  let image: Uint8Array | undefined
+  let truncated = false
+  for (const variable of vars) {
+    const start = base + variable.offset
+    if (!Number.isFinite(start)) continue
+    if (
+      follow === undefined
+      && variable.followBytes
+      && variable.followBytes > 0
+      && size >= 4
+      && addr >= start
+      && addr < start + variable.byteSize
+    ) {
+      const pointee = Number(bits & 0xffffffffn)
+      const end = pointee + variable.followBytes
+      if (pointee > 0 && end <= view.length) follow = view.slice(pointee, end)
+    }
+    if (!variable.layout || start < 0 || start + variable.byteSize > view.length) continue
+    const object = view.slice(start, start + variable.byteSize)
+    const inObject = addr >= start && addr < start + variable.byteSize
+    const span = containerSpan(object, variable.layout, variable.elementSize)
+    const inBuffer = !!span && addr >= span.addr && addr < span.addr + span.size
+    if (!inObject && !inBuffer) continue
+    const decoded = containerImage(view, object, variable.layout, variable.elementSize)
+    image = decoded.image
+    truncated = decoded.truncated
+  }
+  return { follow, image, truncated: truncated ? true : undefined }
+}
+
+function expandedRead(
+  memory: Uint8Array,
+  addr: number,
+  bytes: Uint8Array,
+  variable: MemoryPlanVar,
+  elementAddrs: number[]
+): { followed?: FollowedBytes[]; cycles?: number[]; expandDepth?: number } {
+  if (!variable.expand || !variable.expandDepth || variable.expandDepth <= 0) return {}
+  const followed: FollowedBytes[] = []
+  const cycles: number[] = []
+  const shared = { followed, cycles, visited: new Set<number>() }
+  if (variable.expandElements) {
+    const size = variable.expand.size
+    for (const element of elementAddrs) {
+      if (followed.length >= EXPAND_NODE_LIMIT) break
+      if (element < 0 || element + size > memory.length) continue
+      expandWalk(
+        memory,
+        element,
+        memory.slice(element, element + size),
+        variable.expand,
+        variable.expandDepth,
+        shared
+      )
+    }
+  } else {
+    expandWalk(memory, addr, bytes, variable.expand, variable.expandDepth, shared)
+  }
+  return {
+    followed: followed.length > 0 ? followed : undefined,
+    cycles: cycles.length > 0 ? cycles : undefined,
+    expandDepth: variable.expandDepth,
+  }
 }
 
 /** Copy planned variable bytes out of linear memory. Out-of-range slots are skipped. */
@@ -517,7 +964,26 @@ export function readPlanBytes(
       const end = addr + variable.followBytes
       if (addr > 0 && end <= view.length) follow = view.slice(addr, end)
     }
-    reads.push({ offset: variable.offset, bytes, follow })
+    let image: Uint8Array | undefined
+    let truncated: boolean | undefined
+    let elementAddrs: number[] = []
+    if (variable.layout) {
+      const decoded = containerImage(view, bytes, variable.layout, variable.elementSize, start)
+      image = decoded.image
+      truncated = decoded.truncated ? true : undefined
+      elementAddrs = decoded.addrs
+    }
+    const expanded = expandedRead(view, start, bytes, variable, elementAddrs)
+    reads.push({
+      offset: variable.offset,
+      bytes,
+      follow,
+      image,
+      truncated,
+      followed: expanded.followed,
+      cycles: expanded.cycles,
+      expandDepth: expanded.expandDepth,
+    })
   }
   return reads
 }
