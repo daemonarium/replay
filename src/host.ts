@@ -60,6 +60,8 @@ export interface TraceStoreEvent {
   image?: Uint8Array
   /** The image stopped at the display cap. */
   truncated?: boolean
+  /** Nested containers inside each element of image, in plan order. */
+  elements?: ContainerNode[][]
 }
 
 /** One field the host may follow while expanding a variable. */
@@ -80,6 +82,30 @@ export interface FollowedBytes {
 
 export type ContainerLayout = 'libcxx-string' | 'libcxx-vector' | 'libcxx-tree' | 'libcxx-hash'
 
+/** A libc++ container sitting inside one element of another container. */
+export interface NestedContainerPlan {
+  /** Byte offset of the container object within the element. */
+  offset: number
+  byteSize: number
+  layout: ContainerLayout
+  /** Element width. Absent for strings. */
+  elementSize?: number
+  /** Map key width. Absent for set, string, and vector. */
+  keySize?: number
+  /** Byte offset of the map value within one element of this container. */
+  valueOffset?: number
+  /** Containers inside each element of this one. */
+  children?: NestedContainerPlan[]
+}
+
+/** Image of one nested container, plus the same shape for its elements. */
+export interface ContainerNode {
+  image: Uint8Array
+  truncated?: boolean
+  /** One row per shown element. Each row is that element's nests, in plan order. */
+  elements?: ContainerNode[][]
+}
+
 /** One memory variable to read when its trace point runs. */
 export interface MemoryPlanVar {
   /** Byte offset from the frame base. Negative fbreg offsets are allowed. */
@@ -99,6 +125,8 @@ export interface MemoryPlanVar {
   expandDepth?: number
   /** The schema describes one container element, not the container object. */
   expandElements?: boolean
+  /** Containers found inside each element, down to the trace depth. */
+  nests?: NestedContainerPlan[]
 }
 
 /**
@@ -131,6 +159,8 @@ export interface TraceMemoryEvent {
   cycles?: number[]
   /** Depth used for this expansion. */
   expandDepth?: number
+  /** Nested containers inside each element of image, in plan order. */
+  elements?: ContainerNode[][]
 }
 
 interface ContainerCursor {
@@ -361,6 +391,7 @@ export class ReplayHost {
       follow: extra?.follow,
       image: extra?.image,
       truncated: extra?.truncated,
+      elements: extra?.elements,
     })
   }
 
@@ -454,6 +485,7 @@ export class ReplayHost {
         follow: read.follow,
         image: read.image,
         truncated: read.truncated,
+        elements: read.elements,
         followed: read.followed,
         cycles: read.cycles,
         expandDepth: read.expandDepth,
@@ -478,6 +510,7 @@ export class ReplayHost {
         follow: read.follow,
         image: read.image,
         truncated: read.truncated,
+        elements: read.elements,
         followed: read.followed,
         cycles: read.cycles,
         expandDepth: read.expandDepth,
@@ -588,6 +621,8 @@ export interface PlanRead {
   follow?: Uint8Array
   image?: Uint8Array
   truncated?: boolean
+  /** Nested containers inside each element of image, in plan order. */
+  elements?: ContainerNode[][]
   followed?: FollowedBytes[]
   cycles?: number[]
   expandDepth?: number
@@ -597,6 +632,8 @@ export interface StorePlanExtra {
   follow?: Uint8Array
   image?: Uint8Array
   truncated?: boolean
+  /** Nested containers inside each element of image, in plan order. */
+  elements?: ContainerNode[][]
 }
 
 const STRING_LIMIT = 64
@@ -727,14 +764,58 @@ function assocValues(
   return { image: concatBytes(parts), truncated: count > ASSOC_LIMIT, addrs }
 }
 
+interface ContainerImage {
+  image: Uint8Array
+  truncated: boolean
+  addrs: number[]
+  elements?: ContainerNode[][]
+}
+
+/**
+ * Read each nest out of the elements just copied. A string has no element
+ * nests; its own image is the characters.
+ */
+function attachNests(
+  memory: Uint8Array,
+  decoded: ContainerImage,
+  elementSize: number,
+  nests?: NestedContainerPlan[]
+): ContainerImage {
+  if (!nests || nests.length === 0 || decoded.addrs.length === 0 || elementSize <= 0) return decoded
+  const elements: ContainerNode[][] = []
+  for (let index = 0; index < decoded.addrs.length; index++) {
+    const start = index * elementSize
+    const element = decoded.image.subarray(start, start + elementSize)
+    const row: ContainerNode[] = []
+    for (const nest of nests) {
+      const object = element.subarray(nest.offset, nest.offset + nest.byteSize)
+      const inner = containerImage(
+        memory,
+        object,
+        nest.layout,
+        nest.elementSize,
+        decoded.addrs[index]! + nest.offset,
+        nest.children
+      )
+      const node: ContainerNode = { image: inner.image }
+      if (inner.truncated) node.truncated = true
+      if (inner.elements) node.elements = inner.elements
+      row.push(node)
+    }
+    elements.push(row)
+  }
+  return { ...decoded, elements }
+}
+
 /** Characters or elements of one libc++ ABI 2 object. Empty when the pointer is unusable. */
 export function containerImage(
   memory: Uint8Array,
   objectBytes: Uint8Array,
   layout: ContainerLayout,
   elementSize?: number,
-  objectAddr = 0
-): { image: Uint8Array; truncated: boolean; addrs: number[] } {
+  objectAddr = 0,
+  nests?: NestedContainerPlan[]
+): ContainerImage {
   const empty = { image: new Uint8Array(), truncated: false, addrs: [] as number[] }
   if (layout === 'libcxx-string') {
     if (objectBytes.length < 12) return empty
@@ -759,12 +840,12 @@ export function containerImage(
     const copied = copyLimited(memory, begin, shown * elem, shown * elem)
     const addrs: number[] = []
     for (let index = 0; index < copied.image.length / elem; index++) addrs.push(begin + index * elem)
-    return { image: copied.image, truncated: count > VECTOR_LIMIT, addrs }
+    return attachNests(memory, { image: copied.image, truncated: count > VECTOR_LIMIT, addrs }, elem, nests)
   }
   if (layout === 'libcxx-tree') {
     if (objectBytes.length < 12 || objectAddr <= 0) return empty
     const sentinel = objectAddr + TREE_SENTINEL_OFFSET
-    return assocValues(
+    return attachNests(memory, assocValues(
       memory,
       elem,
       readU32At(objectBytes, 8),
@@ -772,10 +853,10 @@ export function containerImage(
       (node) => treeSuccessor(memory, node, sentinel),
       TREE_VALUE_OFFSET,
       sentinel
-    )
+    ), elem, nests)
   }
   if (objectBytes.length < 20) return empty
-  return assocValues(
+  return attachNests(memory, assocValues(
     memory,
     elem,
     readU32At(objectBytes, HASH_SIZE_OFFSET),
@@ -783,7 +864,7 @@ export function containerImage(
     (node) => readPtr(memory, node),
     HASH_VALUE_OFFSET,
     0
-  )
+  ), elem, nests)
 }
 
 export interface ExpandWalk {
@@ -882,6 +963,7 @@ export function storePlanExtra(
   let follow: Uint8Array | undefined
   let image: Uint8Array | undefined
   let truncated = false
+  let elements: ContainerNode[][] | undefined
   for (const variable of vars) {
     const start = base + variable.offset
     if (!Number.isFinite(start)) continue
@@ -903,11 +985,12 @@ export function storePlanExtra(
     const span = containerSpan(object, variable.layout, variable.elementSize)
     const inBuffer = !!span && addr >= span.addr && addr < span.addr + span.size
     if (!inObject && !inBuffer) continue
-    const decoded = containerImage(view, object, variable.layout, variable.elementSize)
+    const decoded = containerImage(view, object, variable.layout, variable.elementSize, start, variable.nests)
     image = decoded.image
     truncated = decoded.truncated
+    elements = decoded.elements
   }
-  return { follow, image, truncated: truncated ? true : undefined }
+  return { follow, image, truncated: truncated ? true : undefined, elements }
 }
 
 function expandedRead(
@@ -966,11 +1049,13 @@ export function readPlanBytes(
     }
     let image: Uint8Array | undefined
     let truncated: boolean | undefined
+    let elements: ContainerNode[][] | undefined
     let elementAddrs: number[] = []
     if (variable.layout) {
-      const decoded = containerImage(view, bytes, variable.layout, variable.elementSize, start)
+      const decoded = containerImage(view, bytes, variable.layout, variable.elementSize, start, variable.nests)
       image = decoded.image
       truncated = decoded.truncated ? true : undefined
+      elements = decoded.elements
       elementAddrs = decoded.addrs
     }
     const expanded = expandedRead(view, start, bytes, variable, elementAddrs)
@@ -980,6 +1065,7 @@ export function readPlanBytes(
       follow,
       image,
       truncated,
+      elements,
       followed: expanded.followed,
       cycles: expanded.cycles,
       expandDepth: expanded.expandDepth,

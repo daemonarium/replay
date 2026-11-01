@@ -47,6 +47,8 @@ export {
   type FollowedBytes,
   type ExpandWalk,
   type ContainerLayout,
+  type NestedContainerPlan,
+  type ContainerNode,
 } from './host.js'
 export { ReplayRuntime, type ReplayOptions, type ReplayState } from './runtime.js'
 export {
