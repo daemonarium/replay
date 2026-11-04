@@ -63,6 +63,8 @@ export function classifyFrame(typeName: string, header: Record<string, unknown>)
     case 'process_bind_event':
     case 'process_unbind_event':
       return 'topology'
+    case 'process_buffer_event':
+      return 'stimulus'
     case 'process_save_event':
     case 'process_error_event':
     case 'process_killed_event':

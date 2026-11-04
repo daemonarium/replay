@@ -246,6 +246,9 @@ export class ReplayRuntime {
       case 'process_set_mana_limit_event':
         this.host.manaLimit = num(frame.header.mana_limit ?? this.host.manaLimit)
         return
+      case 'process_buffer_event':
+        this.host.applyBufferEvent(frame.header, frame.payload)
+        return
       default:
         return
     }

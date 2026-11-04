@@ -2,7 +2,7 @@ import {
   ModuleSockets,
   ModuleSocket,
 } from '@daemonarium/rpc'
-import { ReplayError } from './types.js'
+import { ReplayError, num } from './types.js'
 
 export type FlushHandler = (socket: number, bytes: Uint8Array) => void
 
@@ -241,6 +241,8 @@ export class ReplayHost {
   private containerFrame = Number.NaN
   /** Last trace of one function activation, so the next line can sample containers. */
   private containerOpen = new Map<string, ContainerCursor>()
+  /** buffer_id -> immutable bytes restored from process_buffer_event. */
+  readonly sharedBuffers = new Map<number, Uint8Array>()
   private onFlush: FlushHandler
 
   constructor(
@@ -283,6 +285,9 @@ export class ReplayHost {
         waos_socket_flush: (socket: number) => host.handleFlush(socket),
         waos_socket_input_drain: (_socket: number) => {},
         waos_use_mana: (mana: number | bigint) => host.useMana(mana),
+        buffer_memcpy: (srcId: number, srcOffset: number, dest: number, bytes: number) =>
+          host.bufferMemcpy(srcId, srcOffset, dest, bytes),
+        buffer_len: (srcId: number) => host.bufferLen(srcId),
       },
     }
     if (traceImport) {
@@ -525,6 +530,55 @@ export class ReplayHost {
     if (this.manaUsed > this.manaLimit) {
       throw new ReplayError(`mana limit exceeded: used=${this.manaUsed} limit=${this.manaLimit}`)
     }
+  }
+
+  // create = 0, destroy = 1, borrow = 2, unborrow = 3.
+  // Create and borrow carry the bytes. Destroy drops them. Unborrow does not:
+  // the guest may already have copied, and a later memcpy in the same trace
+  // still has to see the recorded bytes.
+  applyBufferEvent(header: Record<string, unknown>, payload: Uint8Array): void {
+    const id = num(header.buffer_id)
+    const action = num(header.action)
+    if (action === 1) {
+      this.sharedBuffers.delete(id)
+      return
+    }
+    if (action === 0 || action === 2) {
+      const copy = new Uint8Array(payload.byteLength)
+      copy.set(payload)
+      this.sharedBuffers.set(id, copy)
+    }
+  }
+
+  bufferLen(srcId: number): number {
+    const entry = this.sharedBuffers.get(srcId >>> 0)
+    if (!entry) {
+      throw new ReplayError(`buffer_len: unknown buffer ${srcId}`)
+    }
+    return entry.length
+  }
+
+  bufferMemcpy(srcId: number, srcOffset: number, dest: number, bytes: number): number {
+    const id = srcId >>> 0
+    const offset = srcOffset >>> 0
+    const dst = dest >>> 0
+    const n = bytes >>> 0
+    const entry = this.sharedBuffers.get(id)
+    if (!entry) {
+      throw new ReplayError(`buffer_memcpy: unknown buffer ${id}`)
+    }
+    if (offset > entry.length || n > entry.length - offset) {
+      throw new ReplayError(`buffer_memcpy: range ${offset}+${n} outside buffer ${id}`)
+    }
+    const heap = new Uint8Array(this.memory.buffer)
+    if (dst > heap.length || n > heap.length - dst) {
+      throw new ReplayError(`buffer_memcpy: dest ${dst}+${n} outside linear memory`)
+    }
+    if (n > 0) {
+      this.useMana(n)
+      heap.set(entry.subarray(offset, offset + n), dst)
+    }
+    return 0
   }
 
   getSocket(socket: number): ModuleSocket | undefined {
