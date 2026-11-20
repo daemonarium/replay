@@ -10,6 +10,8 @@ import {
 export {
   buildDumpFromSessionFiles,
   loadWaosrec,
+  loadRecordingBundle,
+  waosrecVersion,
   loadTypeRegistryFromBytes,
   deserializeTypedBytes,
   type SessionFileMap,

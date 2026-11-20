@@ -10,6 +10,7 @@ import {
 } from '@daemonarium/rpc'
 import {
   type BindingsSnapshotView,
+  type RecordingBundle,
   type RecordingDump,
   type SessionMetaView,
   type SnapshotMetaView,
@@ -155,8 +156,38 @@ export function buildDumpFromSessionFiles(
   }
 }
 
+/** First byte is format_version as a uvarint. 1 and 2 fit in one byte. */
+export function waosrecVersion(bytes: Uint8Array): number {
+  if (bytes.length === 0) throw new Error('empty waosrec')
+  if (bytes[0] >= 0x80) throw new Error('unsupported waosrec version')
+  return bytes[0]
+}
+
+export function loadRecordingBundle(bytes: Uint8Array, typeRegistry: TypeRegistry): RecordingBundle {
+  const version = waosrecVersion(bytes)
+  if (version === 1) {
+    return { formatVersion: 1, recordings: [loadWaosrec(bytes, typeRegistry)] }
+  }
+  if (version === 2) {
+    const raw = deserializeTypedBytes(typeRegistry, 'waosrec_package', bytes)
+    const list = Array.isArray(raw.recordings) ? raw.recordings : []
+    if (list.length === 0) throw new Error('package has no recordings')
+    return {
+      formatVersion: 2,
+      recordings: list.map((entry) => dumpFromRaw(entry as Record<string, unknown>)),
+    }
+  }
+  throw new Error(`unsupported waosrec version ${version}`)
+}
+
 export function loadWaosrec(bytes: Uint8Array, typeRegistry: TypeRegistry): RecordingDump {
-  const raw = deserializeTypedBytes(typeRegistry, 'waosrec_file', bytes)
+  const version = waosrecVersion(bytes)
+  if (version === 2) throw new Error('waosrec package; use loadRecordingBundle')
+  if (version !== 1) throw new Error(`unsupported waosrec version ${version}`)
+  return dumpFromRaw(deserializeTypedBytes(typeRegistry, 'waosrec_file', bytes))
+}
+
+function dumpFromRaw(raw: Record<string, unknown>): RecordingDump {
   const manifest = (raw.manifest ?? {}) as Record<string, unknown>
   const session = sessionFromRaw((manifest.session ?? {}) as Record<string, unknown>)
   const anchor = snapshotFromRaw((manifest.anchor ?? {}) as Record<string, unknown>)

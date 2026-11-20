@@ -3,6 +3,7 @@
  */
 export type {
   RecordingDump,
+  RecordingBundle,
   DecodedFrame,
   FrameClass,
   TopologyBinding,
@@ -20,6 +21,8 @@ export {
 export {
   buildDumpFromSessionFiles,
   loadWaosrec,
+  loadRecordingBundle,
+  waosrecVersion,
   loadTypeRegistryFromBytes,
   deserializeTypedBytes,
   type SessionFileMap,

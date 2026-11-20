@@ -38,6 +38,12 @@ export interface RecordingDump {
   registries: Map<string, Uint8Array>
 }
 
+/** One file: version 1 is a single recording, version 2 is a list of them. */
+export interface RecordingBundle {
+  formatVersion: number
+  recordings: RecordingDump[]
+}
+
 export type FrameClass = 'stimulus' | 'expect' | 'topology' | 'anchor' | 'ignore'
 
 export interface DecodedFrame {
