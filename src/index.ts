@@ -53,7 +53,12 @@ export {
   type NestedContainerPlan,
   type ContainerNode,
 } from './host.js'
-export { ReplayRuntime, type ReplayOptions, type ReplayState } from './runtime.js'
+export { ReplayRuntime, type ReplayOptions, type ReplayState, type StateRead } from './runtime.js'
+export {
+  stateIndexForMessage,
+  readAnnotatedMethods,
+  type StateMessageRef,
+} from './stateRead.js'
 export {
   readTraceLocMap,
   readTraceLocalMap,

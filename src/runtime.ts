@@ -1,6 +1,16 @@
 import { parseMonitorFrames, createMonitorCodecs } from './frames.js'
 import { ReplayHost, type MemoryPlanSite, type TraceImportNames } from './host.js'
 import { resolveDataFrameIndex } from './debugReplay.js'
+import { loadTypeRegistryFromBytes } from './sessionFiles.js'
+import {
+  captureMemory,
+  decodeRpcReturn,
+  methodRequest,
+  readAnnotatedMethods,
+  restoreMemory,
+  shortMethodName,
+  type StateRead,
+} from './stateRead.js'
 import {
   type DecodedFrame,
   type RecordingDump,
@@ -20,6 +30,8 @@ export interface ReplayState {
   lastError?: ReplayError
   stopped: boolean
 }
+
+export type { StateRead } from './stateRead.js'
 
 export interface ReplayOptions {
   trace?: TraceImportNames
@@ -169,6 +181,64 @@ export class ReplayRuntime {
       throw err
     }
     return this.state.index < this.frames.length && !this.state.stopped
+  }
+
+  /** Captured socket output. A state read must leave this queue unchanged. */
+  pendingOutput(): Map<number, Uint8Array[]> {
+    const copy = new Map<number, Uint8Array[]>()
+    for (const [socket, chunks] of this.pendingOut) {
+      copy.set(socket, chunks.map((chunk) => chunk.slice()))
+    }
+    return copy
+  }
+
+  /**
+   * Call read-annotated methods on a copy of this recording, at the state
+   * after `seek(atIndex)`. The live host, its memory, and its output queue stay put.
+   */
+  async readAnnotatedState(socket: number, atIndex: number): Promise<StateRead[]> {
+    const key = registryKey(this.dump.session.processId, socket)
+    const registryBytes = this.dump.registries.get(key)
+    if (!registryBytes || registryBytes.length === 0) return []
+    const copy = await ReplayRuntime.create(this.dump)
+    const target = Math.max(0, Math.min(Math.floor(atIndex), copy.frames.length))
+    await copy.seek(target)
+    if (copy.state.lastError || copy.state.index !== target) {
+      throw new ReplayError(copy.state.lastError?.message ?? `stopped at frame ${copy.state.index}`)
+    }
+    return copy.probeReads(socket, registryBytes)
+  }
+
+  private probeReads(socket: number, registryBytes: Uint8Array): StateRead[] {
+    const registry = loadTypeRegistryFromBytes(registryBytes)
+    registry.assignMethodIds()
+    const methods = readAnnotatedMethods(registry)
+    if (methods.length === 0) return []
+    const image = captureMemory(this.host)
+    const reads: StateRead[] = []
+    methods.forEach((method, index) => {
+      restoreMemory(this.host, image)
+      this.pendingOut.set(socket, [])
+      try {
+        const request = methodRequest(registry, method, BigInt(index + 1))
+        this.host.writeInput(socket, request)
+        this.host.callSocketData(socket)
+        const flushed = this.pendingOut.get(socket) ?? []
+        const bytes = flushed[flushed.length - 1] ?? new Uint8Array()
+        reads.push({
+          name: shortMethodName(method.memberName),
+          value: decodeRpcReturn(bytes, registry, method),
+        })
+      } catch (error) {
+        reads.push({
+          name: shortMethodName(method.memberName),
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })
+    restoreMemory(this.host, image)
+    this.pendingOut.set(socket, [])
+    return reads
   }
 
   run(): void {

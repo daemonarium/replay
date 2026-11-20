@@ -28,7 +28,8 @@ export {
   type SessionFileMap,
 } from './sessionFiles.js'
 export { ReplayHost } from './host.js'
-export { ReplayRuntime, type ReplayState } from './runtime.js'
+export { ReplayRuntime, type ReplayState, type StateRead } from './runtime.js'
+export { stateIndexForMessage, type StateMessageRef } from './stateRead.js'
 export {
   resolveDataFrameIndex,
   formatPreviewValue,
