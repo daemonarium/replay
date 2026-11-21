@@ -230,6 +230,8 @@ export class ReplayHost {
   breakBeforeSocketData = false
   /** Set by ReplayRuntime to the frame index before each frame runs. */
   traceFrameIndex = -1
+  /** When false, trace imports stay linked and every trace call is dropped. */
+  recordTrace = true
   readonly traceLog: TraceLogEntry[] = []
   readonly localLog: TraceLocalEvent[] = []
   readonly globalLog: TraceGlobalEvent[] = []
@@ -265,13 +267,15 @@ export class ReplayHost {
     localImport?: TraceImportNames,
     globalImport?: TraceImportNames,
     memoryPlan?: Map<number, MemoryPlanSite>,
-    storeImport?: TraceImportNames
+    storeImport?: TraceImportNames,
+    recordTrace = true
   ): Promise<ReplayHost> {
     const wasmModule = await WebAssembly.compile(code as unknown as BufferSource)
     const requiredPages = Math.max(1, Math.ceil(memorySnapshot.length / 65536))
     const maxPages = Math.max(requiredPages, 2048)
     const memory = new WebAssembly.Memory({ initial: requiredPages, maximum: maxPages })
     const host = new ReplayHost(wasmModule, memory, onFlush)
+    host.recordTrace = recordTrace
     host.manaUsed = manaUsed
     host.manaLimit = manaLimit > 0 ? manaLimit : Number.MAX_SAFE_INTEGER
     host.memoryPlan = memoryPlan
@@ -348,6 +352,7 @@ export class ReplayHost {
   }
 
   handleTrace(locId: number): void {
+    if (!this.recordTrace) return
     const id = typeof locId === 'bigint' ? Number(locId) : locId
     const seq = this.traceSeq
     this.traceLog.push({
@@ -362,6 +367,7 @@ export class ReplayHost {
   }
 
   handleTraceGlobal(locId: number | bigint, globalIndex: number | bigint, bits: bigint | number): void {
+    if (!this.recordTrace) return
     this.globalLog.push({
       seq: this.traceSeq,
       frameIndex: this.traceFrameIndex,
@@ -378,6 +384,7 @@ export class ReplayHost {
     bits: bigint | number,
     size: number | bigint
   ): void {
+    if (!this.recordTrace) return
     const seq = this.traceSeq
     this.traceSeq += 1
     const id = typeof locId === 'bigint' ? Number(locId) : locId
@@ -445,6 +452,7 @@ export class ReplayHost {
   }
 
   handleTraceLocal(locId: number | bigint, localIndex: number | bigint, bits: bigint | number): void {
+    if (!this.recordTrace) return
     this.localLog.push({
       seq: this.traceSeq,
       frameIndex: this.traceFrameIndex,

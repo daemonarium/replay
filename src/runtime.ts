@@ -9,6 +9,8 @@ import {
   readAnnotatedMethods,
   restoreMemory,
   shortMethodName,
+  stateIndexForMessage,
+  type StateMessageRef,
   type StateRead,
 } from './stateRead.js'
 import {
@@ -33,12 +35,19 @@ export interface ReplayState {
 
 export type { StateRead } from './stateRead.js'
 
+export interface AnnotatedStates {
+  initial: Map<number, StateRead[]>
+  byMessage: Map<number, StateRead[]>
+}
+
 export interface ReplayOptions {
   trace?: TraceImportNames
   traceLocal?: TraceImportNames
   traceGlobal?: TraceImportNames
   traceStore?: TraceImportNames
   memoryPlan?: Map<number, MemoryPlanSite>
+  /** When false, trace imports still link and the host drops every trace call. */
+  recordTrace?: boolean
 }
 
 export class ReplayRuntime {
@@ -118,7 +127,8 @@ export class ReplayRuntime {
       options.traceLocal,
       options.traceGlobal,
       options.memoryPlan,
-      options.traceStore
+      options.traceStore,
+      options.recordTrace !== false
     )
     return { host, pendingOut }
   }
@@ -192,6 +202,13 @@ export class ReplayRuntime {
     return copy
   }
 
+  private restorePending(snapshot: Map<number, Uint8Array[]>): void {
+    this.pendingOut.clear()
+    for (const [socket, chunks] of snapshot) {
+      this.pendingOut.set(socket, chunks.map((chunk) => chunk.slice()))
+    }
+  }
+
   /**
    * Call read-annotated methods on a copy of this recording, at the state
    * after `seek(atIndex)`. The live host, its memory, and its output queue stay put.
@@ -200,13 +217,68 @@ export class ReplayRuntime {
     const key = registryKey(this.dump.session.processId, socket)
     const registryBytes = this.dump.registries.get(key)
     if (!registryBytes || registryBytes.length === 0) return []
-    const copy = await ReplayRuntime.create(this.dump)
+    // The copy must link the same trace imports. It does not keep the log.
+    const copy = await ReplayRuntime.create(this.dump, {
+      ...this.options,
+      recordTrace: false,
+      memoryPlan: undefined,
+    })
     const target = Math.max(0, Math.min(Math.floor(atIndex), copy.frames.length))
     await copy.seek(target)
     if (copy.state.lastError || copy.state.index !== target) {
       throw new ReplayError(copy.state.lastError?.message ?? `stopped at frame ${copy.state.index}`)
     }
     return copy.probeReads(socket, registryBytes)
+  }
+
+  /**
+   * Read annotated state after each message on one copy, stepping forward.
+   * The live host is not touched. Trace imports stay linked and the log is dropped.
+   */
+  async readAnnotatedStates(
+    messages: Array<StateMessageRef & { id: number }>
+  ): Promise<AnnotatedStates> {
+    const initial = new Map<number, StateRead[]>()
+    const byMessage = new Map<number, StateRead[]>()
+    const stops: { socket: number; index: number; messageId?: number }[] = []
+    for (const socket of registrySockets(this.dump)) {
+      stops.push({ socket, index: 0 })
+    }
+    for (const message of messages) {
+      const at = indexAfterMessage(this.frames, message)
+      if (at === null) continue
+      const key = registryKey(this.dump.session.processId, message.socket)
+      const bytes = this.dump.registries.get(key)
+      if (!bytes || bytes.length === 0) continue
+      stops.push({ socket: message.socket, index: at, messageId: message.id })
+    }
+    stops.sort((a, b) => a.index - b.index || a.socket - b.socket)
+    if (stops.length === 0) return { initial, byMessage }
+    const copy = await ReplayRuntime.create(this.dump, {
+      ...this.options,
+      recordTrace: false,
+      memoryPlan: undefined,
+    })
+    for (const stop of stops) {
+      while (copy.state.index < stop.index && !copy.state.stopped) {
+        try {
+          if (!copy.step()) break
+        } catch {
+          break
+        }
+      }
+      if (copy.state.lastError || copy.state.index !== stop.index) continue
+      const key = registryKey(this.dump.session.processId, stop.socket)
+      const bytes = this.dump.registries.get(key)
+      if (!bytes) continue
+      const queued = copy.pendingOutput()
+      const reads = copy.probeReads(stop.socket, bytes)
+      copy.restorePending(queued)
+      if (reads.length === 0) continue
+      if (stop.messageId === undefined) initial.set(stop.socket, reads)
+      else byMessage.set(stop.messageId, reads)
+    }
+    return { initial, byMessage }
   }
 
   private probeReads(socket: number, registryBytes: Uint8Array): StateRead[] {
@@ -365,6 +437,25 @@ export class ReplayRuntime {
       this.state.topology.delete(socket)
     }
   }
+}
+
+function registrySockets(dump: RecordingDump): number[] {
+  const prefix = `${dump.session.processId}.`
+  const sockets: number[] = []
+  for (const [key, bytes] of dump.registries) {
+    if (!bytes || bytes.length === 0 || !key.startsWith(prefix)) continue
+    const socket = Number(key.slice(prefix.length))
+    if (Number.isInteger(socket)) sockets.push(socket)
+  }
+  sockets.sort((a, b) => a - b)
+  return sockets
+}
+
+function indexAfterMessage(frames: DecodedFrame[], message: StateMessageRef): number | null {
+  if (message.direction === 'in') return stateIndexForMessage(frames, message, frames.length)
+  if (message.frameIndices.length === 0) return null
+  const last = Math.max(...message.frameIndices)
+  return Math.min(last + 1, frames.length)
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {

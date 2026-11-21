@@ -76,7 +76,14 @@ export function methodRequest(
   registerDynamicCodecs(codecs, registry)
   registerMessageCodecs(codecs, registry)
   ensureRpcCodecs(codecs, registry)
-  const socket = new LocalSocket(0, { inputBufferSize: 65536, outputBufferSize: 65536 })
+  const socket = new LocalSocket(0, {
+    inputBufferSize: 65536,
+    outputBufferSize: 65536,
+    flushThreshold: 65536,
+    dataEventThreshold: 0,
+    drainEventThreshold: 65536,
+    flags: 0,
+  })
   const channel = new FlatSocketMessageChannel(socket, codecs)
   channel.registerMessageType(RPC_REQUEST_TYPE)
   const writer = channel.beginSend(RPC_REQUEST_TYPE, {

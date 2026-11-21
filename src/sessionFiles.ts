@@ -158,9 +158,10 @@ export function buildDumpFromSessionFiles(
 
 /** First byte is format_version as a uvarint. 1 and 2 fit in one byte. */
 export function waosrecVersion(bytes: Uint8Array): number {
-  if (bytes.length === 0) throw new Error('empty waosrec')
-  if (bytes[0] >= 0x80) throw new Error('unsupported waosrec version')
-  return bytes[0]
+  const version = bytes[0]
+  if (version === undefined) throw new Error('empty waosrec')
+  if (version >= 0x80) throw new Error('unsupported waosrec version')
+  return version
 }
 
 export function loadRecordingBundle(bytes: Uint8Array, typeRegistry: TypeRegistry): RecordingBundle {
