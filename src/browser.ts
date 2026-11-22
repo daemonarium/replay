@@ -55,7 +55,7 @@ export type {
   TraceGlobalSlot,
   TraceGlobalMap,
 } from './traceLocMap.js'
-export { stateIndexForMessage, incomingServedSockets, servedStateSockets, type StateMessageRef } from './stateRead.js'
+export { stateIndexForMessage, incomingServedSockets, servedStateSockets, readAnnotatedMethods, shortMethodName, type StateMessageRef } from './stateRead.js'
 export {
   resolveDataFrameIndex,
   formatPreviewValue,
