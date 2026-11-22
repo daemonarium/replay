@@ -313,6 +313,34 @@ export function timelineSegments(
   return segments
 }
 
+/**
+ * The same stretches as timelineSegments, including gaps whose frames have no trace.
+ * A quiet gap still has a guide. Code spines stay in timelineSegments.
+ */
+export function timelineGuides(
+  timeline: ProcessTimeline,
+  frameCount: readonly number[]
+): TimelineSegment[] {
+  const guides: TimelineSegment[] = []
+  for (const lane of timeline.lanes) {
+    const boundaries = boundariesOf(lane)
+    if (boundaries.length === 0) continue
+    const count = frameCount[lane.recordingIndex] ?? 0
+    const lastFrame = count - 1
+    const opening = beforeEnd(boundaries[0]!)
+    guides.push(segment(lane.recordingIndex, null, boundaries[0]!, 0, opening))
+    for (let index = 0; index < boundaries.length - 1; index++) {
+      const from = boundaries[index]!
+      const to = boundaries[index + 1]!
+      guides.push(segment(lane.recordingIndex, from, to, afterStart(from), beforeEnd(to)))
+    }
+    const last = boundaries[boundaries.length - 1]!
+    const closing = afterStart(last)
+    guides.push(segment(lane.recordingIndex, last, null, closing, lastFrame))
+  }
+  return guides
+}
+
 /** One extra row above every message when any process has code before its first message. */
 export function timelineLead(segments: readonly TimelineSegment[]): number {
   return segments.some((item) => item.from === null && item.to !== null) ? 1 : 0

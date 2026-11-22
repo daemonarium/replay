@@ -57,6 +57,8 @@ export { ReplayRuntime, type ReplayOptions, type ReplayState, type StateRead } f
 export {
   stateIndexForMessage,
   readAnnotatedMethods,
+  incomingServedSockets,
+  servedStateSockets,
   type StateMessageRef,
 } from './stateRead.js'
 export {
@@ -122,6 +124,7 @@ export {
   layoutTurnEnds,
   segmentRows,
   timelineLead,
+  timelineGuides,
   timelineSegments,
   turnSegment,
   type ProcessTimeline,

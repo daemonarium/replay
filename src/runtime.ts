@@ -8,6 +8,8 @@ import {
   methodRequest,
   readAnnotatedMethods,
   restoreMemory,
+  incomingServedSockets,
+  servedStateSockets,
   shortMethodName,
   stateIndexForMessage,
   type StateMessageRef,
@@ -18,6 +20,7 @@ import {
   type RecordingDump,
   type TopologyBinding,
   ReplayError,
+  isDirectionIn,
   num,
   registryKey,
 } from './types.js'
@@ -214,6 +217,7 @@ export class ReplayRuntime {
    * after `seek(atIndex)`. The live host, its memory, and its output queue stay put.
    */
   async readAnnotatedState(socket: number, atIndex: number): Promise<StateRead[]> {
+    if (!this.servedSockets().includes(socket)) return []
     const key = registryKey(this.dump.session.processId, socket)
     const registryBytes = this.dump.registries.get(key)
     if (!registryBytes || registryBytes.length === 0) return []
@@ -240,11 +244,13 @@ export class ReplayRuntime {
   ): Promise<AnnotatedStates> {
     const initial = new Map<number, StateRead[]>()
     const byMessage = new Map<number, StateRead[]>()
+    const served = new Set(this.servedSockets())
     const stops: { socket: number; index: number; messageId?: number }[] = []
-    for (const socket of registrySockets(this.dump)) {
+    for (const socket of served) {
       stops.push({ socket, index: 0 })
     }
     for (const message of messages) {
+      if (!served.has(message.socket)) continue
       const at = indexAfterMessage(this.frames, message)
       if (at === null) continue
       const key = registryKey(this.dump.session.processId, message.socket)
@@ -279,6 +285,10 @@ export class ReplayRuntime {
       else byMessage.set(stop.messageId, reads)
     }
     return { initial, byMessage }
+  }
+
+  private servedSockets(): number[] {
+    return servedStateSockets(registrySockets(this.dump), incomingCopySockets(this.frames))
   }
 
   private probeReads(socket: number, registryBytes: Uint8Array): StateRead[] {
@@ -437,6 +447,18 @@ export class ReplayRuntime {
       this.state.topology.delete(socket)
     }
   }
+}
+
+function incomingCopySockets(frames: readonly DecodedFrame[]): Set<number> {
+  const copies: { socket: number; incoming: boolean }[] = []
+  for (const frame of frames) {
+    if (frame.typeName !== 'process_copy_event') continue
+    copies.push({
+      socket: num(frame.header.socket),
+      incoming: isDirectionIn(frame.header.direction),
+    })
+  }
+  return new Set(incomingServedSockets(copies))
 }
 
 function registrySockets(dump: RecordingDump): number[] {

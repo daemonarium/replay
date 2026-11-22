@@ -153,3 +153,36 @@ export function restoreMemory(host: ReplayHost, image: MemoryImage): void {
   new Uint8Array(memory.buffer).set(image.bytes)
   host.manaUsed = image.manaUsed
 }
+
+/**
+ * Sockets this process serves, judged from copy order.
+ * The first copy on a served socket arrives from the peer.
+ * A client socket sends first; a later reply does not make it a state source.
+ */
+export function incomingServedSockets(
+  copies: readonly { socket: number; incoming: boolean }[],
+): number[] {
+  const served = new Set<number>()
+  const sent = new Set<number>()
+  for (const copy of copies) {
+    if (copy.incoming) {
+      if (!sent.has(copy.socket)) served.add(copy.socket)
+    } else {
+      sent.add(copy.socket)
+    }
+  }
+  return [...served]
+}
+
+/**
+ * Sockets whose registry is this process's own API.
+ * Socket 0 is the served object when it has a registry.
+ * Any other socket counts only when the first copy on it arrived from the peer.
+ * A client socket keeps the peer's types and is not a state source.
+ */
+export function servedStateSockets(
+  sockets: readonly number[],
+  incomingCopies: ReadonlySet<number>,
+): number[] {
+  return sockets.filter((socket) => socket === 0 || incomingCopies.has(socket))
+}
