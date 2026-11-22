@@ -1,14 +1,16 @@
-import type { RecordingDump } from './types.js'
+import type { DecodedFrame, RecordingDump } from './types.js'
 import { parseMonitorFrames } from './frames.js'
 import type { StreamDirection, StreamMessage } from './messageStream.js'
 import { stateIndexForMessage } from './stateRead.js'
-import type { MessageLink } from './messageLink.js'
+import { causeFrameIndex, type MessageLink } from './messageLink.js'
 
 export interface TimelineMessage {
   recordingIndex: number
   messageId: number
   direction: StreamDirection
   socket: number
+  timeMs: bigint
+  seq: number
 }
 
 export interface TimelineTurn {
@@ -58,6 +60,23 @@ function hang(turn: TimelineTurn, message: TimelineMessage) {
   turn.messages.push(message)
 }
 
+function stampNumber(value: unknown): bigint {
+  if (typeof value === 'bigint') return value
+  if (typeof value === 'number' && Number.isFinite(value)) return BigInt(value)
+  return 0n
+}
+
+/** Stamp of the message's earliest copy. Missing stamps sort as zero. */
+function messageStamp(frames: DecodedFrame[], message: StreamMessage | undefined): { timeMs: bigint, seq: number } {
+  if (!message || message.frameIndices.length === 0) return { timeMs: 0n, seq: 0 }
+  const index = Math.min(...message.frameIndices)
+  const header = frames[index]?.header
+  return {
+    timeMs: stampNumber(header?.time_ms),
+    seq: Number(header?.seq ?? 0),
+  }
+}
+
 /** One lane per recording. A node is a data or drain turn. An arrow is one linked frame. */
 export function buildProcessTimeline(
   recordings: RecordingDump[],
@@ -98,20 +117,27 @@ export function buildProcessTimeline(
     const delivery = consumerMessage ? deliveryFrame(frames[link.consumer.recordingIndex]!, consumerMessage) : null
     const from = cause === null ? undefined : byId.get(turnId(link.producer.recordingIndex, cause))
     const to = delivery === null ? undefined : byId.get(turnId(link.consumer.recordingIndex, delivery))
+    const producerMessage = streams[link.producer.recordingIndex]?.find((item) => item.id === link.producer.messageId)
+    const producerStamp = messageStamp(frames[link.producer.recordingIndex]!, producerMessage)
     if (from) {
       hang(from, {
         recordingIndex: link.producer.recordingIndex,
         messageId: link.producer.messageId,
         direction: 'out',
         socket: link.producer.socket,
+        timeMs: producerStamp.timeMs,
+        seq: producerStamp.seq,
       })
     }
     if (to && consumerMessage) {
+      const consumerStamp = messageStamp(frames[link.consumer.recordingIndex]!, consumerMessage)
       hang(to, {
         recordingIndex: link.consumer.recordingIndex,
         messageId: link.consumer.messageId,
         direction: 'in',
         socket: link.consumer.socket,
+        timeMs: consumerStamp.timeMs,
+        seq: consumerStamp.seq,
       })
     }
     if (!from || !to) continue
@@ -125,6 +151,28 @@ export function buildProcessTimeline(
       consumerMessageId: link.consumer.messageId,
     })
   }
+
+  // A message with no peer in the package still belongs on its own data or drain turn.
+  streams.forEach((messages, recordingIndex) => {
+    const laneFrames = frames[recordingIndex]!
+    for (const message of messages) {
+      const anchor = message.direction === 'in'
+        ? deliveryFrame(laneFrames, message)
+        : causeFrameIndex(laneFrames, message)
+      if (anchor === null) continue
+      const turn = byId.get(turnId(recordingIndex, anchor))
+      if (!turn) continue
+      const stamp = messageStamp(laneFrames, message)
+      hang(turn, {
+        recordingIndex,
+        messageId: message.id,
+        direction: message.direction,
+        socket: message.socket,
+        timeMs: stamp.timeMs,
+        seq: stamp.seq,
+      })
+    }
+  })
   return { lanes, arrows }
 }
 
@@ -208,6 +256,12 @@ export function layoutTurnEnds(
   for (const arrow of timeline.arrows) {
     outgoing.add(arrow.fromTurn)
     incoming.add(arrow.toTurn)
+  }
+  for (const lane of timeline.lanes) {
+    for (const turn of lane.turns) {
+      if (turn.messages.some((message) => message.direction === 'in')) incoming.add(turn.id)
+      if (turn.messages.some((message) => message.direction === 'out')) outgoing.add(turn.id)
+    }
   }
   const byRank = new Map<number, string[]>()
   let max = 0
@@ -505,7 +559,7 @@ export function layoutMessageRows(
   timeline: ProcessTimeline,
   ends: Map<string, TurnEnds>
 ): TimelineMessageRow[] {
-  const placed: Array<TimelineMessageRow & { rank: number }> = []
+  const placed: Array<TimelineMessageRow & { rank: number, timeMs: bigint, seq: number }> = []
   const used = new Set<string>()
   const keyOf = (recordingIndex: number, messageId: number) => `${recordingIndex}:${messageId}`
 
@@ -524,6 +578,8 @@ export function layoutMessageRows(
       peerMessageId: arrow.consumerMessageId,
       peerTurnId: arrow.toTurn,
       rank: end.leave,
+      timeMs: message.timeMs,
+      seq: message.seq,
     })
     used.add(keyOf(message.recordingIndex, message.messageId))
     used.add(keyOf(arrow.toRecording, arrow.consumerMessageId))
@@ -546,6 +602,8 @@ export function layoutMessageRows(
           peerMessageId: null,
           peerTurnId: null,
           rank: message.direction === 'in' ? end.arrive : end.leave,
+          timeMs: message.timeMs,
+          seq: message.seq,
         })
         used.add(keyOf(message.recordingIndex, message.messageId))
       }
@@ -553,6 +611,8 @@ export function layoutMessageRows(
   }
 
   placed.sort((a, b) => {
+    if (a.timeMs !== b.timeMs) return a.timeMs < b.timeMs ? -1 : 1
+    if (a.seq !== b.seq) return a.seq - b.seq
     if (a.rank !== b.rank) return a.rank - b.rank
     if (a.recordingIndex !== b.recordingIndex) return a.recordingIndex - b.recordingIndex
     return a.messageId - b.messageId

@@ -118,8 +118,11 @@ export function encodeMonitorFrame(
   header: object,
   trailingPayload?: Uint8Array
 ): Uint8Array {
+  const stamped: Record<string, unknown> = { ...(header as Record<string, unknown>) }
+  if (!('time_ms' in stamped)) stamped.time_ms = 0n
+  if (!('seq' in stamped)) stamped.seq = 0
   const { codecs } = createMonitorCodecs()
-  return buildFrameWithWriter(codecs, typeName, header, trailingPayload)
+  return buildFrameWithWriter(codecs, typeName, stamped, trailingPayload)
 }
 
 export interface ParseMonitorFramesOptions {
