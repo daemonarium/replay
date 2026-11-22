@@ -118,6 +118,7 @@ export {
 export {
   assignTurnRanks,
   buildProcessTimeline,
+  layoutMessageRows,
   layoutTurnEnds,
   segmentRows,
   timelineLead,
@@ -127,6 +128,7 @@ export {
   type TimelineArrow,
   type TimelineLane,
   type TimelineMessage,
+  type TimelineMessageRow,
   type TimelineSegment,
   type TimelineSegmentEnd,
   type TimelineTurn,

@@ -435,3 +435,109 @@ function attachmentRow(end: TimelineSegmentEnd, ends: Map<string, TurnEnds>, lea
   const row = end.direction === 'in' ? turn.arrive : turn.leave
   return row + lead
 }
+
+/**
+ * One table row. A linked transfer keeps the send and the delivery together,
+ * so the graph line crosses the row instead of adding a second one.
+ */
+export interface TimelineMessageRow {
+  index: number
+  recordingIndex: number
+  messageId: number
+  direction: 'in' | 'out'
+  turnId: string
+  socket: number
+  peerRecordingIndex: number | null
+  peerMessageId: number | null
+  peerTurnId: string | null
+}
+
+function hungMessage(
+  timeline: ProcessTimeline,
+  recordingIndex: number,
+  turnId: string,
+  messageId: number
+): TimelineMessage | undefined {
+  for (const lane of timeline.lanes) {
+    if (lane.recordingIndex !== recordingIndex) continue
+    for (const turn of lane.turns) {
+      if (turn.id !== turnId) continue
+      return turn.messages.find((item) => item.messageId === messageId)
+    }
+  }
+  return undefined
+}
+
+/**
+ * One row per linked transfer, ordered by the send. Two sends that leave
+ * together take the next rows. A delivery shares its send's row. A hung
+ * message with no arrow still gets its own row.
+ */
+export function layoutMessageRows(
+  timeline: ProcessTimeline,
+  ends: Map<string, TurnEnds>
+): TimelineMessageRow[] {
+  const placed: Array<TimelineMessageRow & { rank: number }> = []
+  const used = new Set<string>()
+  const keyOf = (recordingIndex: number, messageId: number) => `${recordingIndex}:${messageId}`
+
+  for (const arrow of timeline.arrows) {
+    const end = ends.get(arrow.fromTurn)
+    const message = hungMessage(timeline, arrow.fromRecording, arrow.fromTurn, arrow.producerMessageId)
+    if (!end || !message) continue
+    placed.push({
+      index: 0,
+      recordingIndex: message.recordingIndex,
+      messageId: message.messageId,
+      direction: message.direction,
+      turnId: arrow.fromTurn,
+      socket: message.socket,
+      peerRecordingIndex: arrow.toRecording,
+      peerMessageId: arrow.consumerMessageId,
+      peerTurnId: arrow.toTurn,
+      rank: end.leave,
+    })
+    used.add(keyOf(message.recordingIndex, message.messageId))
+    used.add(keyOf(arrow.toRecording, arrow.consumerMessageId))
+  }
+
+  for (const lane of timeline.lanes) {
+    for (const turn of lane.turns) {
+      const end = ends.get(turn.id)
+      if (!end) continue
+      for (const message of turn.messages) {
+        if (used.has(keyOf(message.recordingIndex, message.messageId))) continue
+        placed.push({
+          index: 0,
+          recordingIndex: message.recordingIndex,
+          messageId: message.messageId,
+          direction: message.direction,
+          turnId: turn.id,
+          socket: message.socket,
+          peerRecordingIndex: null,
+          peerMessageId: null,
+          peerTurnId: null,
+          rank: message.direction === 'in' ? end.arrive : end.leave,
+        })
+        used.add(keyOf(message.recordingIndex, message.messageId))
+      }
+    }
+  }
+
+  placed.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank
+    if (a.recordingIndex !== b.recordingIndex) return a.recordingIndex - b.recordingIndex
+    return a.messageId - b.messageId
+  })
+  return placed.map((item, index) => ({
+    index,
+    recordingIndex: item.recordingIndex,
+    messageId: item.messageId,
+    direction: item.direction,
+    turnId: item.turnId,
+    socket: item.socket,
+    peerRecordingIndex: item.peerRecordingIndex,
+    peerMessageId: item.peerMessageId,
+    peerTurnId: item.peerTurnId,
+  }))
+}
