@@ -288,6 +288,9 @@ export class ReplayHost {
       waos: {
         waos_socket_flush: (socket: number) => host.handleFlush(socket),
         waos_socket_input_drain: (_socket: number) => {},
+        // The sender marks itself failed after an uncaught RPC error. Replay
+        // has no kernel, so the import stays callable and does not stop the tape.
+        waos_fault: (_ptr: number) => {},
         waos_use_mana: (mana: number | bigint) => host.useMana(mana),
         buffer_memcpy: (srcId: number, srcOffset: number, dest: number, bytes: number) =>
           host.bufferMemcpy(srcId, srcOffset, dest, bytes),

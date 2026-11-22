@@ -102,3 +102,33 @@ export {
   type RpcEnrichment,
   type RpcCallArg,
 } from './rpcEnrich.js'
+export {
+  causeFrameIndex,
+  linkBoards,
+  linkForMessage,
+  linkRecordingMessages,
+  traceIndexForMessage,
+  type LinkBoard,
+  type LinkBoardRow,
+  type LinkCell,
+  type LinkSide,
+  type MessageEndpoint,
+  type MessageLink,
+} from './messageLink.js'
+export {
+  assignTurnRanks,
+  buildProcessTimeline,
+  layoutTurnEnds,
+  segmentRows,
+  timelineLead,
+  timelineSegments,
+  turnSegment,
+  type ProcessTimeline,
+  type TimelineArrow,
+  type TimelineLane,
+  type TimelineMessage,
+  type TimelineSegment,
+  type TimelineSegmentEnd,
+  type TimelineTurn,
+  type TurnEnds,
+} from './timeline.js'
