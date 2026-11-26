@@ -120,4 +120,4 @@ export {
   type TimelineTurn,
   type TurnEnds,
 } from './timeline.js'
-export { timelineGraph, type GraphArrow, type GraphArrowSource, type GraphLane, type GraphLine, type RowBox, type TimelineGraph, type TimelineGraphInput } from './timelineGraph.js'
+export { timelineGraph, type GraphArrow, type GraphArrowSource, type GraphLane, type GraphLayout, type GraphLine, type RowBox, type TimelineGraph, type TimelineGraphInput } from './timelineGraph.js'

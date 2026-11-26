@@ -1,9 +1,27 @@
 import type { TimelineMessageRow, TimelineSegment } from './timeline.js'
 
-/** One measured card or table row. `top` is relative to the stack that holds the graph. */
+/**
+ * One measured card or table row. `top` is relative to the stack that holds the graph.
+ * `head` is the message description. Code below it is not part of the message.
+ * When `head` is missing, the whole row is the message, as in the debugger.
+ */
 export interface RowBox {
   top: number
   height: number
+  head?: number
+}
+
+/** Fractions of the message head. The rest of the card is code after the message. */
+export interface GraphLayout {
+  /** Share of the head that is code before the arrow. Default 0.25. */
+  lead?: number
+  /** Share of the head used by the arrow's vertical drop. Default 0.5. */
+  message?: number
+  /**
+   * Fixed arrow drop in pixels. When set, it replaces `message` and is clamped
+   * to the head so the angle does not grow with a taller description.
+   */
+  messageDrop?: number
 }
 
 export interface GraphLane {
@@ -65,6 +83,9 @@ export interface TimelineGraphInput {
   /** Indexed by `row.index`. A hole uses the fallback row. */
   boxes: readonly RowBox[]
   column?: number
+  lead?: number
+  message?: number
+  messageDrop?: number
   /**
    * When true, code before the first message starts at the top of the stack.
    * The debugger keeps the short stub above that message.
@@ -83,14 +104,40 @@ export interface TimelineGraph {
 const FALLBACK_ROW = 36
 const COLUMN = 52
 
+interface AnchorLayout {
+  lead: number
+  message: number
+  messageDrop?: number
+}
+
 function boxOf(boxes: readonly RowBox[], index: number): RowBox {
   return boxes[index] ?? { top: index * FALLBACK_ROW, height: FALLBACK_ROW }
 }
 
-/** Departure sits a quarter down the row. Arrival sits three quarters down. */
-function anchorY(boxes: readonly RowBox[], index: number, edge: 'depart' | 'arrive'): number {
-  const box = boxOf(boxes, index)
-  return box.top + box.height * (edge === 'depart' ? 0.25 : 0.75)
+/** The message band. A missing or oversized head is the whole row. */
+function headOf(box: RowBox): number {
+  if (box.head == null || !(box.head > 0)) return box.height
+  return Math.min(box.head, box.height)
+}
+
+/**
+ * The quarters belong to the message head, not the card body.
+ * Departure is the end of the leading code. Arrival is the end of the arrow.
+ * Everything below that is code after the message.
+ */
+function departY(box: RowBox, layout: AnchorLayout): number {
+  const head = headOf(box)
+  const lead = layout.lead * head
+  if (layout.messageDrop == null) return box.top + lead
+  const drop = Math.min(Math.max(0, layout.messageDrop), head)
+  return box.top + Math.min(lead, head - drop)
+}
+
+function arriveY(box: RowBox, layout: AnchorLayout): number {
+  const head = headOf(box)
+  const depart = departY(box, layout)
+  if (layout.messageDrop == null) return depart + layout.message * head
+  return depart + Math.min(Math.max(0, layout.messageDrop), head)
 }
 
 function rowHolds(row: TimelineMessageRow, recordingIndex: number, messageId: number): boolean {
@@ -135,10 +182,12 @@ function anchorOf(
   messageIds: readonly number[],
   direction: 'in' | 'out',
   which: 'from' | 'to',
+  layout: AnchorLayout,
 ): number | null {
   const index = boundaryRow(rows, recordingIndex, messageIds, which)
   if (index === null) return null
-  return anchorY(boxes, index, direction === 'out' ? 'depart' : 'arrive')
+  const box = boxOf(boxes, index)
+  return direction === 'out' ? departY(box, layout) : arriveY(box, layout)
 }
 
 function laneIndexOf(lanes: readonly GraphLane[], recordingIndex: number): number {
@@ -164,6 +213,7 @@ function stretchLines(
   boxes: readonly RowBox[],
   column: number,
   openingFromTop: boolean,
+  layout: AnchorLayout,
 ): GraphLine[] {
   const lines: GraphLine[] = []
   for (const item of items) {
@@ -175,21 +225,21 @@ function stretchLines(
     let openRow: number | null = null
     if (item.from === null && item.to !== null) {
       const top = boundaryRow(rows, item.recordingIndex, item.to.messageIds, 'to')
-      const anchor = anchorOf(rows, boxes, item.recordingIndex, item.to.messageIds, item.to.direction, 'to')
+      const anchor = anchorOf(rows, boxes, item.recordingIndex, item.to.messageIds, item.to.direction, 'to', layout)
       if (top === null || anchor === null) continue
       y2 = anchor
-      y1 = openingFromTop ? 0 : Math.max(0, y2 - boxOf(boxes, top).height / 4)
+      y1 = openingFromTop ? 0 : Math.max(0, y2 - headOf(boxOf(boxes, top)) / 4)
       openRow = top
     } else if (item.to === null && item.from !== null) {
       const bottom = boundaryRow(rows, item.recordingIndex, item.from.messageIds, 'from')
-      const anchor = anchorOf(rows, boxes, item.recordingIndex, item.from.messageIds, item.from.direction, 'from')
+      const anchor = anchorOf(rows, boxes, item.recordingIndex, item.from.messageIds, item.from.direction, 'from', layout)
       if (bottom === null || anchor === null) continue
       y1 = anchor
-      y2 = y1 + boxOf(boxes, bottom).height / 4
+      y2 = y1 + headOf(boxOf(boxes, bottom)) / 4
       openRow = bottom
     } else if (item.from !== null && item.to !== null) {
-      const start = anchorOf(rows, boxes, item.recordingIndex, item.from.messageIds, item.from.direction, 'from')
-      const end = anchorOf(rows, boxes, item.recordingIndex, item.to.messageIds, item.to.direction, 'to')
+      const start = anchorOf(rows, boxes, item.recordingIndex, item.from.messageIds, item.from.direction, 'from', layout)
+      const end = anchorOf(rows, boxes, item.recordingIndex, item.to.messageIds, item.to.direction, 'to', layout)
       if (start === null || end === null || end <= start) continue
       y1 = start
       y2 = end
@@ -217,6 +267,11 @@ function stretchLines(
 export function timelineGraph(input: TimelineGraphInput): TimelineGraph {
   const column = input.column ?? COLUMN
   const openingFromTop = input.openingFromTop ?? false
+  const layout: AnchorLayout = {
+    lead: input.lead ?? 0.25,
+    message: input.message ?? 0.5,
+    messageDrop: input.messageDrop,
+  }
   const laneCount = Math.max(1, input.lanes.length)
   const arrows: GraphArrow[] = []
   for (const arrow of input.arrows) {
@@ -226,8 +281,8 @@ export function timelineGraph(input: TimelineGraphInput): TimelineGraph {
     const fromLane = laneIndexOf(input.lanes, arrow.fromRecording)
     const toLane = laneIndexOf(input.lanes, arrow.toRecording)
     if (fromLane < 0 || toLane < 0) continue
-    const y1 = anchorY(input.boxes, fromIndex, 'depart')
-    const y2 = anchorY(input.boxes, toIndex, 'arrive')
+    const y1 = departY(boxOf(input.boxes, fromIndex), layout)
+    const y2 = arriveY(boxOf(input.boxes, toIndex), layout)
     arrows.push({
       id: arrow.id,
       label: arrow.label,
@@ -247,8 +302,8 @@ export function timelineGraph(input: TimelineGraphInput): TimelineGraph {
     })
   }
   return {
-    spines: stretchLines(input.segments, input.lanes, input.rows, input.boxes, column, openingFromTop),
-    guides: stretchLines(input.guides, input.lanes, input.rows, input.boxes, column, openingFromTop),
+    spines: stretchLines(input.segments, input.lanes, input.rows, input.boxes, column, openingFromTop, layout),
+    guides: stretchLines(input.guides, input.lanes, input.rows, input.boxes, column, openingFromTop, layout),
     arrows,
     width: laneCount * column,
     height: graphHeight(input.boxes, input.rows.length),
