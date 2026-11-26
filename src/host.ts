@@ -111,6 +111,10 @@ export interface MemoryPlanVar {
   /** Byte offset from the frame base. Negative fbreg offsets are allowed. */
   offset: number
   byteSize: number
+  /** When set, the dword at the address is a pointer and the value starts at pointer + indirect. */
+  indirect?: number
+  /** When set, this wasm local's value is the base instead of the site frame base. */
+  baseLocal?: number
   /** When set, the variable is a pointer and this many bytes are read at its target. */
   followBytes?: number
   /** libc++ ABI 2 container. The object itself is byteSize bytes. */
@@ -146,6 +150,10 @@ export interface TraceMemoryEvent {
   frameIndex: number
   locId: number
   offset: number
+  /** Addend used when the slot is a pointer to the value. */
+  indirect?: number
+  /** Wasm local used as this read's base. Absent when the site frame base was used. */
+  baseLocal?: number
   bytes: Uint8Array
   follow?: Uint8Array
   /** Characters or container elements decoded from the object. */
@@ -497,6 +505,7 @@ export class ReplayHost {
         frameIndex: this.traceFrameIndex,
         locId: previous.locId,
         offset: read.offset,
+        ...(read.indirect !== undefined ? { indirect: read.indirect } : {}),
         bytes: read.bytes,
         follow: read.follow,
         image: read.image,
@@ -513,24 +522,42 @@ export class ReplayHost {
   private capturePlannedMemory(locId: number, seq: number): void {
     const site = this.memoryPlan?.get(locId)
     if (!site || site.vars.length === 0) return
-    const base = this.frameBase(site, seq)
-    if (base === undefined) return
-    const reads = readPlanBytes(this.liveMemory(), base, site.vars)
-    for (const read of reads) {
-      this.memoryLog.push({
-        seq,
-        frameIndex: this.traceFrameIndex,
-        locId,
-        offset: read.offset,
-        bytes: read.bytes,
-        follow: read.follow,
-        image: read.image,
-        truncated: read.truncated,
-        elements: read.elements,
-        followed: read.followed,
-        cycles: read.cycles,
-        expandDepth: read.expandDepth,
-      })
+    const groups = new Map<number | undefined, MemoryPlanVar[]>()
+    for (const variable of site.vars) {
+      const key = variable.baseLocal
+      const list = groups.get(key) ?? []
+      list.push(variable)
+      groups.set(key, list)
+    }
+    for (const [key, vars] of groups) {
+      const base = key === undefined
+        ? this.frameBase(site, seq)
+        : frameBaseFromLogs(
+          { ...site, frameBaseLocal: key, frameBaseGlobal: undefined },
+          seq,
+          this.traceFrameIndex,
+          this.localLog,
+          this.globalLog,
+        )
+      if (base === undefined) continue
+      for (const read of readPlanBytes(this.liveMemory(), base, vars)) {
+        this.memoryLog.push({
+          seq,
+          frameIndex: this.traceFrameIndex,
+          locId,
+          offset: read.offset,
+          ...(read.indirect !== undefined ? { indirect: read.indirect } : {}),
+          ...(key !== undefined ? { baseLocal: key } : {}),
+          bytes: read.bytes,
+          follow: read.follow,
+          image: read.image,
+          truncated: read.truncated,
+          elements: read.elements,
+          followed: read.followed,
+          cycles: read.cycles,
+          expandDepth: read.expandDepth,
+        })
+      }
     }
   }
 
@@ -682,6 +709,8 @@ export function frameBaseFromLogs(
 
 export interface PlanRead {
   offset: number
+  /** Addend used when the slot is a pointer to the value. */
+  indirect?: number
   bytes: Uint8Array
   follow?: Uint8Array
   image?: Uint8Array
@@ -1010,7 +1039,7 @@ export function containerPostRead(
   site: MemoryPlanSite,
   base: number
 ): PlanRead[] {
-  const vars = site.vars.filter((variable) => variable.layout)
+  const vars = site.vars.filter((variable) => variable.layout && variable.baseLocal === undefined)
   if (vars.length === 0) return []
   return readPlanBytes(memory, base, vars)
 }
@@ -1102,8 +1131,15 @@ export function readPlanBytes(
   const view = new Uint8Array(memory.buffer)
   const reads: PlanRead[] = []
   for (const variable of vars) {
-    const start = base + variable.offset
-    if (!Number.isFinite(start) || variable.byteSize <= 0) continue
+    const slot = base + variable.offset
+    if (!Number.isFinite(slot) || variable.byteSize <= 0) continue
+    let start = slot
+    if (variable.indirect !== undefined) {
+      if (slot < 0 || slot + 4 > view.length) continue
+      const ptr = new DataView(view.buffer, view.byteOffset + slot, 4).getUint32(0, true)
+      if (ptr === 0) continue
+      start = ptr + variable.indirect
+    }
     if (start < 0 || start + variable.byteSize > view.length) continue
     const bytes = view.slice(start, start + variable.byteSize)
     let follow: Uint8Array | undefined
@@ -1126,6 +1162,7 @@ export function readPlanBytes(
     const expanded = expandedRead(view, start, bytes, variable, elementAddrs)
     reads.push({
       offset: variable.offset,
+      ...(variable.indirect !== undefined ? { indirect: variable.indirect } : {}),
       bytes,
       follow,
       image,
