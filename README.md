@@ -25,4 +25,6 @@ that point, and the debugger can hide the resume's dispatch switch.
 
 `ReplayRuntime` restores the snapshot, walks monitor frames, applies
 stimulus, and asserts recorded Copy OUT bytes. A mismatch throws
-`ReplayError`.
+`ReplayError`. A wasm trap stops the same way, with `lastError` set, and
+keeps the trace of that frame. The UI uses that frame's last source line as
+the fault line.
