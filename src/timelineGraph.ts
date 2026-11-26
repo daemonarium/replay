@@ -97,6 +97,8 @@ export interface TimelineGraph {
   spines: GraphLine[]
   guides: GraphLine[]
   arrows: GraphArrow[]
+  /** Horizontal center of each lane, in the same order as `input.lanes`. */
+  laneX: number[]
   width: number
   height: number
 }
@@ -305,6 +307,7 @@ export function timelineGraph(input: TimelineGraphInput): TimelineGraph {
     spines: stretchLines(input.segments, input.lanes, input.rows, input.boxes, column, openingFromTop, layout),
     guides: stretchLines(input.guides, input.lanes, input.rows, input.boxes, column, openingFromTop, layout),
     arrows,
+    laneX: input.lanes.map((_, index) => xOf(index, column)),
     width: laneCount * column,
     height: graphHeight(input.boxes, input.rows.length),
   }
