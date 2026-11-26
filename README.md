@@ -16,6 +16,11 @@ module-debugger can share one runtime.
 asset `fixtures/waosrec.rpc_description.bin`. `recordingHash` stays there
 too — it is UI hash state, not replay.
 
+The loc map (`readTraceLocMap`) is what names each trace point. A coroutine
+resume is a separate function there (`play() (resume)` or a linkage name
+ending in `.resume`). `TraceLine.functionName` and `TraceLine.column` keep
+that point, and the debugger can hide the resume's dispatch switch.
+
 ## What it runs
 
 `ReplayRuntime` restores the snapshot, walks monitor frames, applies
