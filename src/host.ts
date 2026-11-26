@@ -150,6 +150,8 @@ export interface TraceMemoryEvent {
   frameIndex: number
   locId: number
   offset: number
+  /** Address of `bytes` in linear memory. */
+  addr?: number
   /** Addend used when the slot is a pointer to the value. */
   indirect?: number
   /** Wasm local used as this read's base. Absent when the site frame base was used. */
@@ -438,24 +440,47 @@ export class ReplayHost {
    * variable, that variable's pointer target, or a libc++ string/vector buffer.
    * A module with no plan keeps every store.
    */
+  /** Address of the variable's bytes. An indirect slot is the pointer plus its addend. */
+  private plannedAddress(site: MemoryPlanSite, variable: MemoryPlanVar, seq: number): number | undefined {
+    const base = variable.baseLocal === undefined
+      ? this.frameBase(site, seq)
+      : frameBaseFromLogs(
+        { ...site, frameBaseLocal: variable.baseLocal, frameBaseGlobal: undefined },
+        seq,
+        this.traceFrameIndex,
+        this.localLog,
+        this.globalLog,
+      )
+    if (base === undefined) return undefined
+    let start = base + variable.offset
+    if (variable.indirect !== undefined) {
+      const memory = this.liveMemory()
+      if (start < 0 || start + 4 > memory.buffer.byteLength) return undefined
+      const ptr = new DataView(memory.buffer).getUint32(start, true)
+      if (ptr === 0) return undefined
+      start = ptr + variable.indirect
+    }
+    if (!Number.isFinite(start) || start < 0) return undefined
+    return start
+  }
+
   private keepStore(locId: number, addr: number, seq: number): boolean {
     const site = this.memoryPlan?.get(locId)
     if (!site) return true
-    const base = this.frameBase(site, seq)
-    if (base === undefined) return false
     const memory = this.liveMemory()
     const bytes = new Uint8Array(memory.buffer)
     const view = new DataView(memory.buffer)
     const limit = memory.buffer.byteLength
     for (const variable of site.vars) {
-      const start = base + variable.offset
+      const start = this.plannedAddress(site, variable, seq)
+      if (start === undefined) continue
       if (addr >= start && addr < start + variable.byteSize) return true
-      if (variable.layout && start >= 0 && start + variable.byteSize <= limit) {
+      if (variable.layout && start + variable.byteSize <= limit) {
         const span = containerSpan(bytes.subarray(start, start + variable.byteSize), variable.layout, variable.elementSize)
         if (span && addr >= span.addr && addr < span.addr + span.size) return true
       }
       if (!variable.followBytes || variable.followBytes <= 0 || variable.byteSize < 4) continue
-      if (start < 0 || start + 4 > limit) continue
+      if (start + 4 > limit) continue
       const pointee = view.getUint32(start, true)
       if (pointee > 0 && addr >= pointee && addr < pointee + variable.followBytes) return true
     }
@@ -505,6 +530,7 @@ export class ReplayHost {
         frameIndex: this.traceFrameIndex,
         locId: previous.locId,
         offset: read.offset,
+        ...(read.addr !== undefined ? { addr: read.addr } : {}),
         ...(read.indirect !== undefined ? { indirect: read.indirect } : {}),
         bytes: read.bytes,
         follow: read.follow,
@@ -546,6 +572,7 @@ export class ReplayHost {
           frameIndex: this.traceFrameIndex,
           locId,
           offset: read.offset,
+          ...(read.addr !== undefined ? { addr: read.addr } : {}),
           ...(read.indirect !== undefined ? { indirect: read.indirect } : {}),
           ...(key !== undefined ? { baseLocal: key } : {}),
           bytes: read.bytes,
@@ -709,6 +736,8 @@ export function frameBaseFromLogs(
 
 export interface PlanRead {
   offset: number
+  /** Address of `bytes` in linear memory. */
+  addr?: number
   /** Addend used when the slot is a pointer to the value. */
   indirect?: number
   bytes: Uint8Array
@@ -1162,6 +1191,7 @@ export function readPlanBytes(
     const expanded = expandedRead(view, start, bytes, variable, elementAddrs)
     reads.push({
       offset: variable.offset,
+      addr: start,
       ...(variable.indirect !== undefined ? { indirect: variable.indirect } : {}),
       bytes,
       follow,
